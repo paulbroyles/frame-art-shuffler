@@ -99,9 +99,8 @@ DATA_DIR = Path("/config/frame_art_shuffler")
 PROGRESS_LOG_FILE = DATA_DIR / "upload.log"
 
 
-def _log_progress(msg: str) -> None:
-    """Log message to the shared progress file."""
-    _LOGGER.info(msg)
+def _write_progress(msg: str) -> None:
+    """Append one line to the progress file. Blocking; never call from the event loop."""
     try:
         # Ensure directory exists
         if not PROGRESS_LOG_FILE.parent.exists():
@@ -118,14 +117,43 @@ def _log_progress(msg: str) -> None:
         pass
 
 
-def _clear_progress() -> None:
-    """Clear the progress log file."""
+def _truncate_progress() -> None:
+    """Empty the progress file. Blocking; never call from the event loop."""
     try:
         if PROGRESS_LOG_FILE.parent.exists():
             with open(PROGRESS_LOG_FILE, "w", encoding="utf-8") as f:
                 f.write("")
     except Exception:
         pass
+
+
+def _offload(fn, *args) -> None:
+    """Run blocking file I/O off the event loop when one is running.
+
+    _log_progress/_clear_progress are called from async code paths (e.g.
+    set_art_on_tv_deleteothers), and synchronous file writes there trip Home
+    Assistant's blocking-call detector. Both helpers swallow their own
+    exceptions, so the executor future is intentionally not awaited.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is None:
+        fn(*args)
+    else:
+        loop.run_in_executor(None, fn, *args)
+
+
+def _log_progress(msg: str) -> None:
+    """Log message to the shared progress file."""
+    _LOGGER.info(msg)
+    _offload(_write_progress, msg)
+
+
+def _clear_progress() -> None:
+    """Clear the progress log file."""
+    _offload(_truncate_progress)
 
 
 class FrameArtError(Exception):

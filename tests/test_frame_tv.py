@@ -128,3 +128,75 @@ class TestUploadDetectingDeepSleep:
             assert upload_cancelled.is_set(), "Upload task was not cancelled after deep-sleep abort"
 
         asyncio.run(_run())
+
+
+class TestProgressLogOffload:
+    """_log_progress must not do file I/O on the event loop thread.
+
+    Home Assistant's blocking-call detector flagged the synchronous
+    open(PROGRESS_LOG_FILE, "a") inside _log_progress, reached via
+    set_art_on_tv_deleteothers while running in the loop.
+    """
+
+    def test_writes_inline_when_no_loop_running(self):
+        from custom_components.frame_art_shuffler import frame_tv
+
+        calls = []
+        with patch.object(frame_tv, "_write_progress", side_effect=lambda m: calls.append(m)):
+            frame_tv._log_progress("no loop")
+
+        assert calls == ["no loop"]
+
+    def test_write_runs_off_the_loop_thread(self):
+        """The file write must land on a different thread than the event loop."""
+        import threading
+        from custom_components.frame_art_shuffler import frame_tv
+
+        async def _run():
+            loop_thread = threading.get_ident()
+            done = threading.Event()
+            seen = {}
+
+            def _capture(msg):
+                seen["thread"] = threading.get_ident()
+                seen["msg"] = msg
+                done.set()
+
+            with patch.object(frame_tv, "_write_progress", side_effect=_capture):
+                frame_tv._log_progress("in loop")
+                await asyncio.get_running_loop().run_in_executor(None, done.wait, 5)
+
+            assert seen["msg"] == "in loop"
+            assert seen["thread"] != loop_thread, "write ran on the event loop thread"
+
+        asyncio.run(_run())
+
+    def test_clear_progress_runs_off_the_loop_thread(self):
+        import threading
+        from custom_components.frame_art_shuffler import frame_tv
+
+        async def _run():
+            loop_thread = threading.get_ident()
+            done = threading.Event()
+            seen = {}
+
+            def _capture():
+                seen["thread"] = threading.get_ident()
+                done.set()
+
+            with patch.object(frame_tv, "_truncate_progress", side_effect=_capture):
+                frame_tv._clear_progress()
+                await asyncio.get_running_loop().run_in_executor(None, done.wait, 5)
+
+            assert seen["thread"] != loop_thread, "truncate ran on the event loop thread"
+
+        asyncio.run(_run())
+
+    def test_log_progress_still_logs_immediately(self):
+        """The logger call stays synchronous — only the file write is deferred."""
+        from custom_components.frame_art_shuffler import frame_tv
+
+        with patch.object(frame_tv, "_write_progress"):
+            with patch.object(frame_tv._LOGGER, "info") as mock_info:
+                frame_tv._log_progress("hello")
+        mock_info.assert_called_once_with("hello")

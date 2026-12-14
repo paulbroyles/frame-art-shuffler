@@ -3406,7 +3406,9 @@ if _HA_AVAILABLE:
                 return
 
             # Check if this device belongs to our integration
-            if not any(entry.entry_id in entry_id for entry_id in device.config_entries):
+            # DeviceEntry.config_entries is deprecated (removed in HA 2027.10);
+            # a device belongs to exactly one config entry.
+            if device.config_entry_id != entry.entry_id:
                 return
 
             # Extract TV ID from device identifiers
