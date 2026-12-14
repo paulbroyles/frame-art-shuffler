@@ -151,12 +151,15 @@ async def async_setup_entry(
             # Only notify HA if state actually changed
             new_screen_on = tv_status_cache[tv_id].get("screen_on")
 
-            # The screen just came on: the TV is awake, so this is when to stage the next
+            # While the screen is on the TV is awake, so this is when to stage the next
             # image if nothing usable is staged (a silent screen-off shuffle defers its
-            # staging to here rather than racing the TV into deep sleep).
-            if new_screen_on is True and old_screen_on is not True:
-                _LOGGER.debug("Screen on detected by poll for %s", tv_name)
-                async_stage_on_screen_on(hass, entry, tv_id)
+            # staging to here rather than racing the TV into deep sleep).  Staging runs
+            # at once when the screen comes on and is retried with backoff if it fails.
+            if new_screen_on is True:
+                transition = old_screen_on is not True
+                if transition:
+                    _LOGGER.debug("Screen on detected by poll for %s", tv_name)
+                async_stage_on_screen_on(hass, entry, tv_id, transition=transition)
             
             if tv_id in tracked:
                 screen_entity = tracked[tv_id]

@@ -145,7 +145,8 @@ packet is ignored until the TV has really fallen asleep.
 - **Staging (pre-upload) only runs while the screen is on**, and the screen-on
   transition in the status poll stages the next image if nothing usable is staged. So
   a screen-off shuffle is normally a fast-path select of an image staged while the TV
-  was awake.
+  was awake. If staging fails while the screen stays on, the poll retries it with
+  backoff (60 s, doubling to 15 min) until something is staged.
 - **A visible wake re-checks that the file still exists.** The connectivity check can
   stall for over a minute against a TV that is falling asleep (vendored samsungtvws
   3.0.5 waited for `ms.channel.connect`/`ms.channel.ready` with no timeout; fixed by the

@@ -9,6 +9,7 @@ run overlapping transfers for the same device.
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -722,19 +723,60 @@ async def _async_pre_upload_next(
         running.discard(tv_id)
 
 
-def async_stage_on_screen_on(hass: HomeAssistant, entry: Any, tv_id: str) -> None:
-    """Called when the screen poll sees the screen turn on.
+# Staging retry while the screen stays on: first retry after this long, doubling
+# up to the maximum.  Covers a pre-upload that failed (e.g. HA's API not ready
+# right after a restart, a TV upload error) while the screen never turned off.
+_STAGE_RETRY_START = 60   # seconds
+_STAGE_RETRY_MAX = 900    # seconds
 
-    If nothing usable is staged (deferred at screen-off, an earlier pre-upload failed,
-    or the tagset changed), stage the next image now, while the TV is awake.
+
+def async_stage_on_screen_on(
+    hass: HomeAssistant, entry: Any, tv_id: str, *, transition: bool = True,
+) -> None:
+    """Make sure an image is staged while the screen is on.
+
+    Called by the screen poll on every cycle while the screen is on, with
+    transition=True on the cycle where it turned on.  If nothing usable is
+    staged (deferred at screen-off, an earlier pre-upload failed, or the tagset
+    changed), stage the next image while the TV is awake: at once on the
+    transition, otherwise on a backoff so a failure is retried without hammering
+    the TV or the add-on.
     """
     entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    retries = entry_data.setdefault("stage_retry", {})
     staged = entry_data.get("staged_images", {}).get(tv_id)
     if staged:
         tagset_cache = entry_data.get("tagset_cache")
         tagsets = (tagset_cache.get_all() or None) if tagset_cache else None
         if staged.get("tagset_fingerprint") == get_tagset_fingerprint(entry, tv_id, tagsets=tagsets):
+            retries.pop(tv_id, None)
             return
+
+    # Staging or an upload already under way: let it finish before judging.
+    if tv_id in entry_data.get("pre_upload_running", set()) or tv_id in entry_data.get(
+        "upload_in_progress", set()
+    ):
+        return
+
+    now = time.monotonic()
+    state = retries.get(tv_id)
+    if transition:
+        delay = _STAGE_RETRY_START
+    elif state is None:
+        # Nothing staged but no attempt seen yet (e.g. a shuffle's own pre-upload
+        # is about to start): give it one interval before stepping in.
+        retries[tv_id] = {"delay": _STAGE_RETRY_START, "next": now + _STAGE_RETRY_START}
+        return
+    elif now < state["next"]:
+        return
+    else:
+        delay = min(state["delay"] * 2, _STAGE_RETRY_MAX)
+        tv_config = get_tv_config(entry, tv_id) or {}
+        _LOGGER.info(
+            "pre-upload: nothing staged for %s while the screen is on; retrying (next retry in %ss)",
+            tv_config.get("name", tv_id), delay,
+        )
+    retries[tv_id] = {"delay": delay, "next": now + delay}
     hass.async_create_task(
         _async_pre_upload_next(hass, entry, tv_id, entry_data),
         f"pre-upload-screen-on-{tv_id}",

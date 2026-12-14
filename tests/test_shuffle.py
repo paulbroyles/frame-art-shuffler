@@ -1944,3 +1944,64 @@ class TestWebSourceFailureAttribution:
 
         assert asyncio.run(_run()) is None
         assert "tv1" not in entry_data["send_image_errors"]
+
+
+class TestStagingRetryWhileScreenOn:
+    """A failed staging is retried with backoff while the screen stays on."""
+
+    def _setup(self):
+        entry_data = {"tagset_cache": _LoadedTagsetCache(_TAGSETS), "staged_images": {}}
+        return entry_data, _make_hass(entry_data=entry_data)
+
+    def _poll(self, hass, *, at, transition=False):
+        from custom_components.frame_art_shuffler.shuffle import async_stage_on_screen_on
+
+        with (
+            patch(
+                "custom_components.frame_art_shuffler.shuffle._async_pre_upload_next",
+                new=MagicMock(return_value="coro"),
+            ),
+            patch("custom_components.frame_art_shuffler.shuffle.time.monotonic", return_value=at),
+        ):
+            async_stage_on_screen_on(hass, _make_entry(), "tv1", transition=transition)
+        return hass.async_create_task.call_count
+
+    def test_backoff_doubles_after_failed_staging(self):
+        entry_data, hass = self._setup()
+        assert self._poll(hass, at=0, transition=True) == 1      # screen came on: stage now
+        assert self._poll(hass, at=10) == 1                      # failed; wait 60 s
+        assert self._poll(hass, at=59) == 1
+        assert self._poll(hass, at=60) == 2                      # retry 1
+        assert entry_data["stage_retry"]["tv1"]["delay"] == 120
+        assert self._poll(hass, at=170) == 2
+        assert self._poll(hass, at=180) == 3                     # retry 2 after 120 s
+
+    def test_backoff_capped(self):
+        entry_data, hass = self._setup()
+        entry_data["stage_retry"] = {"tv1": {"delay": 900, "next": 0}}
+        self._poll(hass, at=1)
+        assert entry_data["stage_retry"]["tv1"]["delay"] == 900
+
+    def test_no_immediate_attempt_without_transition(self):
+        """Screen already on, nothing staged, no attempt seen: wait one interval first."""
+        entry_data, hass = self._setup()
+        assert self._poll(hass, at=0) == 0
+        assert self._poll(hass, at=60) == 1
+
+    def test_waits_while_staging_running(self):
+        entry_data, hass = self._setup()
+        entry_data["pre_upload_running"] = {"tv1"}
+        entry_data["stage_retry"] = {"tv1": {"delay": 60, "next": 0}}
+        assert self._poll(hass, at=100) == 0
+
+    def test_success_clears_retry_state(self):
+        from custom_components.frame_art_shuffler.config_entry import get_tagset_fingerprint
+
+        entry_data, hass = self._setup()
+        entry_data["stage_retry"] = {"tv1": {"delay": 240, "next": 0}}
+        entry_data["staged_images"]["tv1"] = {
+            "content_id": "MY_F1",
+            "tagset_fingerprint": get_tagset_fingerprint(_make_entry(), "tv1", tagsets=_TAGSETS),
+        }
+        assert self._poll(hass, at=100) == 0
+        assert "tv1" not in entry_data["stage_retry"]
