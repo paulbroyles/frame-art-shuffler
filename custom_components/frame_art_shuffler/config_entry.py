@@ -447,3 +447,12 @@ def get_tagset_fingerprint(
         sort_keys=True,
     )
     return hashlib.md5(blob.encode()).hexdigest()[:12]
+
+
+def get_tv_device(hass: HomeAssistant, entry_id: str, tv_id: str):
+    """Return the HA device registry entry for a TV in this config entry, or None."""
+    from homeassistant.helpers import device_registry as dr
+
+    from .const import DOMAIN
+
+    return dr.async_get(hass).async_get_device_by_identifier((DOMAIN, tv_id), entry_id)

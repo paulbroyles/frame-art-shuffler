@@ -1175,12 +1175,7 @@ class TestUploadGuardDeadlock:
                 http_unblock.set()
 
             with (
-                patch(
-                    "custom_components.frame_art_shuffler.shuffle.dr.async_get",
-                    return_value=MagicMock(
-                        async_get_device=MagicMock(return_value=mock_device)
-                    ),
-                ),
+                patch("custom_components.frame_art_shuffler.shuffle.get_tv_device", return_value=mock_device),
                 patch(
                     "custom_components.frame_art_shuffler.shuffle.async_get_clientsession",
                     return_value=mock_session,
@@ -1266,12 +1261,7 @@ class TestUploadGuardDeadlock:
                 return result
 
             with (
-                patch(
-                    "custom_components.frame_art_shuffler.shuffle.dr.async_get",
-                    return_value=MagicMock(
-                        async_get_device=MagicMock(return_value=mock_device)
-                    ),
-                ),
+                patch("custom_components.frame_art_shuffler.shuffle.get_tv_device", return_value=mock_device),
                 patch(
                     "custom_components.frame_art_shuffler.shuffle.async_get_clientsession",
                     return_value=mock_session,
@@ -1366,7 +1356,7 @@ class TestFastPathConcurrency:
                     ),
                     patch("custom_components.frame_art_shuffler.shuffle.log_activity"),
                     patch("custom_components.frame_art_shuffler.shuffle.async_dispatcher_send"),
-                    patch("custom_components.frame_art_shuffler.shuffle.dr"),
+                    patch("custom_components.frame_art_shuffler.shuffle.get_tv_device"),
                     patch("custom_components.frame_art_shuffler.shuffle.async_get_clientsession"),
                 ):
                     return await _async_fast_path_shuffle(
@@ -1389,7 +1379,7 @@ class TestFastPathConcurrency:
                     ),
                     patch("custom_components.frame_art_shuffler.shuffle.log_activity"),
                     patch("custom_components.frame_art_shuffler.shuffle.async_dispatcher_send"),
-                    patch("custom_components.frame_art_shuffler.shuffle.dr"),
+                    patch("custom_components.frame_art_shuffler.shuffle.get_tv_device"),
                     patch("custom_components.frame_art_shuffler.shuffle.async_get_clientsession"),
                 ):
                     result = await _async_fast_path_shuffle(
@@ -1462,7 +1452,7 @@ class TestFastPathConcurrency:
                 ),
                 patch("custom_components.frame_art_shuffler.shuffle.log_activity"),
                 patch("custom_components.frame_art_shuffler.shuffle.async_dispatcher_send"),
-                patch("custom_components.frame_art_shuffler.shuffle.dr"),
+                patch("custom_components.frame_art_shuffler.shuffle.get_tv_device"),
                 patch("custom_components.frame_art_shuffler.shuffle.async_get_clientsession"),
             )
             with patches[0], patches[1], patches[2], patches[3], patches[4]:
@@ -1906,3 +1896,51 @@ class TestStageOnScreenOn:
     def test_leaves_fresh_staged_image_alone(self):
         staged = {"content_id": "MY_F1", "tagset_fingerprint": self._fingerprint()}
         self._call(staged).assert_not_called()
+
+
+class TestWebSourceFailureAttribution:
+    """A failed TV upload must not be reported as a web-source failure."""
+
+    def _fail(self, entry_data, detail="Request failed with status code 500"):
+        from custom_components.frame_art_shuffler.shuffle import _web_source_failure
+
+        return _web_source_failure(entry_data, "tv1", "Test TV", "Web source fetch failed", detail)
+
+    def test_recorded_send_image_error_is_reported_as_tv_failure(self):
+        entry_data = {"send_image_errors": {"tv1": "Upload failed after 3 attempts: timed out"}}
+        message = self._fail(entry_data)
+        assert message == "TV upload failed for Test TV: Upload failed after 3 attempts: timed out"
+        assert "tv1" not in entry_data["send_image_errors"]  # consumed
+
+    def test_upload_still_running_at_timeout(self):
+        message = self._fail({"upload_in_progress": {"tv1"}}, TimeoutError())
+        assert message.startswith("TV upload still running for Test TV")
+        assert "TimeoutError" in message
+
+    def test_genuine_web_source_failure_keeps_default(self):
+        assert self._fail({}) == "Web source fetch failed for Test TV: Request failed with status code 500"
+
+    def test_empty_exception_message_names_the_type(self):
+        assert self._fail({}, TimeoutError()).endswith(": TimeoutError")
+
+    def test_stale_error_cleared_before_call(self):
+        """An error left from an earlier call must not be blamed on this one."""
+        from custom_components.frame_art_shuffler.shuffle import _async_web_source_send
+
+        entry = _make_entry()
+        entry_data = {"send_image_errors": {"tv1": "old failure"}}
+        hass = _make_hass(entry_data=entry_data)
+        resp = MagicMock()
+        resp.json = AsyncMock(return_value={"success": False, "error": "no images matched"})
+        session = MagicMock()
+        session.post = AsyncMock(return_value=resp)
+
+        async def _run():
+            with (
+                patch("custom_components.frame_art_shuffler.shuffle.get_tv_device", return_value=MagicMock(id="dev1")),
+                patch("custom_components.frame_art_shuffler.shuffle.async_get_clientsession", return_value=session),
+            ):
+                return await _async_web_source_send(hass, entry, "tv1", "Test TV", entry_data, select=False)
+
+        assert asyncio.run(_run()) is None
+        assert "tv1" not in entry_data["send_image_errors"]

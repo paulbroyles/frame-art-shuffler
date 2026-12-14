@@ -14,7 +14,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import device_registry as dr
 
-from .config_entry import get_tv_config, update_tv_config
+from .config_entry import get_tv_config, get_tv_device, update_tv_config
 from .const import DOMAIN, CONF_ENABLE_AUTO_SHUFFLE, CONF_LIGHT_SENSOR
 from .frame_tv import tv_on, tv_off, tv_screen_on, set_art_mode, is_art_mode_enabled, is_screen_on, check_rest_state, delete_token, toggle_tv_orientation, get_tv_model_year, wake_into_art_mode, FrameArtError
 from .shuffle import async_shuffle_tv
@@ -110,7 +110,7 @@ class FrameArtRemoveTVButton(ButtonEntity):
         
         # Find the device for this TV
         identifier = self._tv_id
-        device = device_registry.async_get_device(identifiers={(DOMAIN, identifier)})
+        device = get_tv_device(self.hass, self._entry.entry_id, identifier)
         
         if device:
             # Remove the device (this will trigger our device_removed listener)

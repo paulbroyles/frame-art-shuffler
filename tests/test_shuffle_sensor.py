@@ -145,7 +145,7 @@ class TestFastPathWebSourceEntityPicture:
         mock_device = MagicMock()
         mock_device.id = "device-abc"
         mock_registry = MagicMock()
-        mock_registry.async_get_device = MagicMock(return_value=mock_device)
+        mock_registry.async_get_device_by_identifier = MagicMock(return_value=mock_device)
 
         async def _run():
             with (
@@ -154,7 +154,7 @@ class TestFastPathWebSourceEntityPicture:
                     new=AsyncMock(return_value=True),
                 ),
                 patch(
-                    "custom_components.frame_art_shuffler.shuffle.dr.async_get",
+                    "homeassistant.helpers.device_registry.async_get",
                     return_value=mock_registry,
                 ),
                 patch(
@@ -217,7 +217,7 @@ class TestFastPathWebSourceEntityPicture:
         mock_device = MagicMock()
         mock_device.id = "device-abc"
         mock_registry = MagicMock()
-        mock_registry.async_get_device = MagicMock(return_value=mock_device)
+        mock_registry.async_get_device_by_identifier = MagicMock(return_value=mock_device)
 
         # Simulate promote call raising an exception
         mock_session = MagicMock()
@@ -230,7 +230,7 @@ class TestFastPathWebSourceEntityPicture:
                     new=AsyncMock(return_value=True),
                 ),
                 patch(
-                    "custom_components.frame_art_shuffler.shuffle.dr.async_get",
+                    "homeassistant.helpers.device_registry.async_get",
                     return_value=mock_registry,
                 ),
                 patch(
@@ -257,3 +257,17 @@ class TestFastPathWebSourceEntityPicture:
         artwork_sensor.set_artwork.assert_called_once()
         # set_cache_file should NOT be called when promote failed
         artwork_sensor.set_cache_file.assert_not_called()
+
+
+def test_no_sensor_uses_config_entity_category():
+    """HA 2026.12 refuses to add sensors in the CONFIG category."""
+    from custom_components.frame_art_shuffler import sensor
+
+    EntityCategory = sensor.EntityCategory
+    descriptions = [
+        v for name, v in vars(sensor).items()
+        if name.endswith("_DESCRIPTION") and hasattr(v, "entity_category")
+    ]
+    assert descriptions
+    offenders = [d.key for d in descriptions if d.entity_category == EntityCategory.CONFIG]
+    assert offenders == []

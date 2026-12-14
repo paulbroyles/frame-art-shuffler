@@ -51,7 +51,7 @@ def _make_device_registry(device_id=DEVICE_ID):
     device = MagicMock()
     device.id = device_id
     registry = MagicMock()
-    registry.async_get_device = MagicMock(return_value=device)
+    registry.async_get_device_by_identifier = MagicMock(return_value=device)
     return registry
 
 
@@ -159,7 +159,7 @@ class TestInvalidateWebPrefetchForTv:
             session = _make_session()
 
             registry = MagicMock()
-            registry.async_get_device = MagicMock(return_value=None)
+            registry.async_get_device_by_identifier = MagicMock(return_value=None)
 
             with (
                 patch("custom_components.frame_art_shuffler.dr.async_get", return_value=registry),

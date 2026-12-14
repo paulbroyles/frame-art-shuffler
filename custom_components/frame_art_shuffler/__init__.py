@@ -105,7 +105,7 @@ if _HA_AVAILABLE:
     )
     from .display_log import DisplayLogManager
     from .coordinator import FrameArtCoordinator
-    from .config_entry import get_tv_config, get_global_tagsets, list_tv_configs, remove_tv_config, update_tv_config, update_global_tagsets, get_effective_tags
+    from .config_entry import get_tv_config, get_tv_device, get_global_tagsets, list_tv_configs, remove_tv_config, update_tv_config, update_global_tagsets, get_effective_tags
     from . import frame_tv
     from .frame_tv import TOKEN_DIR as DEFAULT_TOKEN_DIR, TVConnectionManager, set_token_directory, tv_on, tv_off, set_art_mode, is_screen_on, get_tv_model_year
     from .image_cache import ImageMetadataCache
@@ -416,8 +416,7 @@ if _HA_AVAILABLE:
         from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: E402
 
         mgr_url: str = entry.data.get("frame_art_manager_url", "http://localhost:8099")
-        registry = dr.async_get(hass)
-        device = registry.async_get_device(identifiers={(DOMAIN, tv_id)})
+        device = get_tv_device(hass, entry.entry_id, tv_id)
         if not device:
             return
         device_id = device.id
@@ -1050,6 +1049,25 @@ if _HA_AVAILABLE:
             return []
 
         async def async_handle_send_image(call: ServiceCall) -> dict[str, Any] | None:
+            """Run send_image, recording a failure for the TV it targeted.
+
+            Web-source shuffles reach the TV through the manager add-on, which calls
+            back into this service.  When the upload fails the add-on only reports a
+            bare HTTP 500, so the shuffle records the real error here and
+            _async_web_source_send reports it as a TV upload failure.
+            """
+            target_entry, tv_id, tv_data = await _resolve_tv_from_call(call)
+            try:
+                return await _async_send_image(call, target_entry, tv_id, tv_data)
+            except Exception as err:
+                data = hass.data.get(DOMAIN, {}).get(target_entry.entry_id)
+                if data is not None:
+                    data.setdefault("send_image_errors", {})[tv_id] = str(err) or type(err).__name__
+                raise
+
+        async def _async_send_image(
+            call: ServiceCall, target_entry: Any, tv_id: str, tv_data: dict[str, Any],
+        ) -> dict[str, Any] | None:
             """Handle the send_image service.
 
             When select=True (default): upload, select as current artwork,
@@ -1061,7 +1079,6 @@ if _HA_AVAILABLE:
 
             Always returns {content_id} when called with return_response.
             """
-            target_entry, tv_id, tv_data = await _resolve_tv_from_call(call)
             data = hass.data[DOMAIN][target_entry.entry_id]
 
             select = call.data.get("select", True)
@@ -1379,12 +1396,10 @@ if _HA_AVAILABLE:
             if not device:
                 raise ServiceValidationError(f"Device {device_id} not found")
 
-            target_entry: Any | None = None
-            for eid in device.config_entries:
-                config_entry = hass.config_entries.async_get_entry(eid)
-                if config_entry and config_entry.domain == DOMAIN:
-                    target_entry = config_entry
-                    break
+            # A device belongs to exactly one config entry (config_entries is deprecated).
+            target_entry: Any | None = hass.config_entries.async_get_entry(device.config_entry_id)
+            if target_entry and target_entry.domain != DOMAIN:
+                target_entry = None
 
             if not target_entry:
                 raise ServiceValidationError(f"No Frame Art Shuffler config entry found for device {device_id}")

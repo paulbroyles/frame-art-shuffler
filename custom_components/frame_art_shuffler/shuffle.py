@@ -15,12 +15,12 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .activity import log_activity
 from .config_entry import (
+    get_tv_device,
     get_active_tagset_name,
     get_effective_tags,
     get_tagset_fingerprint,
@@ -274,6 +274,25 @@ async def _async_trigger_prefetch(
         _LOGGER.debug("Pre-fetch trigger failed for device %s (non-fatal): %s", device_id, err)
 
 
+def _web_source_failure(
+    entry_data: dict[str, Any], tv_id: str, tv_name: str, default: str, detail: Any,
+) -> str:
+    """Describe a failed fetch-and-send call, blaming the TV when the TV failed.
+
+    The add-on fetches the image and then calls our send_image service to upload
+    it.  If that upload failed, send_image recorded the real error; report it
+    instead of the add-on's generic HTTP 500.  If the TV upload is still running
+    when our call times out, say so rather than blaming the web source.
+    """
+    detail_text = str(detail) or type(detail).__name__
+    tv_error = entry_data.get("send_image_errors", {}).pop(tv_id, None)
+    if tv_error:
+        return f"TV upload failed for {tv_name}: {tv_error}"
+    if tv_id in entry_data.get("upload_in_progress", set()):
+        return f"TV upload still running for {tv_name} when the web source call gave up ({detail_text})"
+    return f"{default} for {tv_name}: {detail_text}"
+
+
 async def _async_web_source_send(
     hass: HomeAssistant,
     entry: Any,
@@ -299,8 +318,7 @@ async def _async_web_source_send(
     Returns a dict with response data, or None on failure (select=False only).
     Raises FrameArtError on failure when select=True.
     """
-    registry = dr.async_get(hass)
-    device = registry.async_get_device(identifiers={(DOMAIN, tv_id)})
+    device = get_tv_device(hass, entry.entry_id, tv_id)
     if not device:
         if select:
             raise FrameArtError(f"Could not find HA device for TV '{tv_name}' (id: {tv_id})")
@@ -326,6 +344,10 @@ async def _async_web_source_send(
     # the send_image service, which runs under async_guarded_upload and sets
     # the flag for the actual TV WebSocket operation.  Setting it here would
     # cause send_image to see the flag already set and immediately 500.
+    # send_image (called back by the add-on) records its failure here; see
+    # _web_source_failure.  Clear any stale one from an earlier call.
+    send_image_errors = entry_data.setdefault("send_image_errors", {})
+    send_image_errors.pop(tv_id, None)
     try:
         async with asyncio.timeout(65 if select else 120):
             resp = await session.post(
@@ -334,16 +356,18 @@ async def _async_web_source_send(
             )
             data = await resp.json()
     except Exception as err:
+        message = _web_source_failure(entry_data, tv_id, tv_name, "Web source API call failed", err)
         if select:
-            raise FrameArtError(f"Web source API call failed for {tv_name}: {err}") from err
-        _LOGGER.warning("pre-upload: web source fetch-and-send failed for %s: %s", tv_name, err)
+            raise FrameArtError(message) from err
+        _LOGGER.warning("pre-upload: %s", message)
         return None
 
     if not data.get("success"):
         error_msg = data.get("error", "Unknown error")
+        message = _web_source_failure(entry_data, tv_id, tv_name, "Web source fetch failed", error_msg)
         if select:
-            raise FrameArtError(f"Web source fetch failed for {tv_name}: {error_msg}")
-        _LOGGER.warning("pre-upload: web source fetch-and-send returned error for %s: %s", tv_name, error_msg)
+            raise FrameArtError(message)
+        _LOGGER.warning("pre-upload: %s", message)
         return None
 
     if select:
@@ -491,8 +515,7 @@ async def _async_fast_path_shuffle(
         # Promote staged cache → display cache on the add-on so the artwork
         # page serves the correct image for what's now on the TV.
         promote_cache_file = None
-        registry = dr.async_get(hass)
-        device = registry.async_get_device(identifiers={(DOMAIN, tv_id)})
+        device = get_tv_device(hass, entry.entry_id, tv_id)
         if device:
             frame_art_manager_url = entry.data.get(
                 "frame_art_manager_url", "http://localhost:8099",

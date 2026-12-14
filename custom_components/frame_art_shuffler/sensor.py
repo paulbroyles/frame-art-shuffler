@@ -11,12 +11,12 @@ from homeassistant.components.sensor import SensorEntity, SensorEntityDescriptio
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_NAME, EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .config_entry import (
+    get_tv_device,
     get_active_tagset_name,
     get_effective_tags,
     get_tag_weights,
@@ -163,7 +163,8 @@ CURRENT_FILTER_DESCRIPTION = SensorEntityDescription(
 MATTE_FILTER_DESCRIPTION = SensorEntityDescription(
     key="matte_filter",
     icon="mdi:image-filter-frames",
-    entity_category=EntityCategory.CONFIG,
+    # HA rejects sensors in the CONFIG category (2026.12+); sensors are diagnostic.
+    entity_category=EntityCategory.DIAGNOSTIC,
     translation_key="matte_filter",
 )
 
@@ -1749,8 +1750,7 @@ class FrameArtArtworkPageUrlSensor(SensorEntity):
         Uses the HA device registry ID (stable UUID) so the URL remains valid
         even if the TV is renamed.
         """
-        registry = dr.async_get(self._hass)
-        device = registry.async_get_device(identifiers={(DOMAIN, self._tv_id)})
+        device = get_tv_device(self._hass, self._entry.entry_id, self._tv_id)
         device_id = device.id if device else self._tv_slug
         return f"/api/hassio/app/local_frame_art_manager/artwork/{device_id}"
 
