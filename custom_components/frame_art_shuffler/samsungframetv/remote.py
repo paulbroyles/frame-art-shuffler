@@ -11,9 +11,9 @@ import time
 from typing import Any, Dict, List, Optional, Union
 import warnings
 
-from samsungtvws.event import ED_INSTALLED_APP_EVENT, parse_installed_app
+from .event import ED_INSTALLED_APP_EVENT, parse_installed_app  # vendored: was absolute samsungframetv.event
 
-from . import art, connection, helper, rest, shortcuts
+from . import art, connection, exceptions, helper, rest, shortcuts
 from .command import SamsungTVCommand, SamsungTVSleepCommand
 
 _LOGGING = logging.getLogger(__name__)
@@ -239,7 +239,11 @@ class SamsungTVWS(connection.SamsungTVWSConnection):
         )
         self._rest_api: Optional[rest.SamsungTVRest] = None
         self._app_list: Optional[List[Dict[str, Any]]] = None
-        year = self._get_rest_api().get_model_year()
+        try:
+            year = self._get_rest_api().get_model_year()
+        except (exceptions.HttpApiError, ValueError):
+            _LOGGING.debug('Unable to get model year from {} - may be off?'.format(host))
+            year = 0
         if not self.token:
             self.token = self._get_token()
         if not self.token and year >= 24:   #initialize token now for 2024+ tv's
@@ -338,7 +342,7 @@ class SamsungTVWS(connection.SamsungTVWSConnection):
         if self._rest_api is None:
             self._rest_api = rest.SamsungTVRest(self.host, self.port, self.timeout)
         return self._rest_api
-
+        
     def on(self) -> bool:
         return self._get_rest_api().rest_power_state()
 

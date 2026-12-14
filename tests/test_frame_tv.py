@@ -323,3 +323,106 @@ class TestSetArtSilentNeverWakes:
             mock_on.assert_not_called()
 
         asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Vendored samsungframetv 4.4.0: behaviour we rely on
+# ---------------------------------------------------------------------------
+
+class TestFrameArtClientNoAnswer:
+    """select_image / delete_list must raise when the TV doesn't answer.
+
+    Upstream sends both as no_reply requests and returns None on timeout; our
+    subclass turns that back into an error so a shuffle isn't reported as done.
+    """
+
+    def _client(self):
+        from custom_components.frame_art_shuffler.frame_tv import _FrameArtClient
+
+        return _FrameArtClient(host="192.0.2.1", port=8002, timeout=1)
+
+    def test_select_image_raises_on_no_answer(self):
+        client = self._client()
+        client._send_art_request = AsyncMock(return_value=None)
+        with pytest.raises(Exception, match="did not answer"):
+            asyncio.run(client.select_image("MY_F0001", show=False))
+
+    def test_select_image_returns_reply(self):
+        client = self._client()
+        client._send_art_request = AsyncMock(return_value={"event": "select_image"})
+        assert asyncio.run(client.select_image("MY_F0001")) == {"event": "select_image"}
+        sent = client._send_art_request.call_args.args[0]
+        assert sent["request"] == "select_image"
+        assert sent["content_id"] == "MY_F0001"
+
+    def test_delete_list_raises_on_no_answer(self):
+        client = self._client()
+        client._send_art_request = AsyncMock(return_value=None)
+        with pytest.raises(Exception, match="did not answer"):
+            asyncio.run(client.delete_list(["MY_F0001"]))
+
+    def test_constructor_does_no_io(self):
+        """4.x no longer calls the blocking get_token() from __init__."""
+        with patch(
+            "custom_components.frame_art_shuffler.samsungframetv.async_art.SamsungTVAsyncArt.get_token",
+            side_effect=AssertionError("blocking get_token called"),
+        ):
+            self._client()
+
+
+class TestReconnectResetsArtService:
+    def test_fresh_connection_clears_library_cooldown(self):
+        from custom_components.frame_art_shuffler.frame_tv import TVConnectionManager
+
+        mgr = TVConnectionManager("192.0.2.1")
+        art = mgr.art
+        art._art_unavailable_until = 10**12  # library is failing fast
+        art._art_cooldown = 240
+        art.start_listening = AsyncMock(return_value=True)
+
+        with patch(
+            "custom_components.frame_art_shuffler.frame_tv._ensure_token", new=AsyncMock(),
+        ):
+            asyncio.run(mgr.ensure_connected())
+
+        assert art.art_service_available
+        assert art._art_cooldown == 0
+        art.start_listening.assert_awaited_once()
+
+
+class TestFrameArtClientFileIO:
+    """Token and image reads happen in an executor, not on the event loop."""
+
+    def _client(self, token_file):
+        from custom_components.frame_art_shuffler.frame_tv import _FrameArtClient
+
+        return _FrameArtClient(host="192.0.2.1", port=8002, timeout=1, token_file=str(token_file))
+
+    def test_token_served_from_memory_after_load(self, tmp_path):
+        tok = tmp_path / "tv.token"
+        tok.write_text("12345678")
+        client = self._client(tok)
+        asyncio.run(client.load_token())
+        tok.unlink()  # a disk read now would return None
+        with patch("builtins.open", side_effect=AssertionError("disk read on loop")):
+            assert client._get_token() == "12345678"
+
+    def test_missing_token_file_does_not_reread(self, tmp_path):
+        client = self._client(tmp_path / "missing.token")
+        asyncio.run(client.load_token())
+        with patch("builtins.open", side_effect=AssertionError("disk read on loop")):
+            assert client._get_token() is None
+
+    def test_upload_path_sends_bytes_with_suffix_type(self, tmp_path):
+        from custom_components.frame_art_shuffler.samsungframetv.async_art import SamsungTVAsyncArt
+
+        img = tmp_path / "art.jpg"
+        img.write_bytes(b"\xff\xd8jpegdata")
+        client = self._client(tmp_path / "t.token")
+        with patch.object(SamsungTVAsyncArt, "upload", new=AsyncMock(return_value="MY_F0001")) as up:
+            result = asyncio.run(client.upload(str(img), matte="none", timeout=5))
+        assert result == "MY_F0001"
+        args, kwargs = up.call_args
+        assert args[0] == b"\xff\xd8jpegdata"
+        assert kwargs["file_type"] == "jpg"
+        assert kwargs["matte"] == "none"

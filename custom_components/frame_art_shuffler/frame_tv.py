@@ -13,7 +13,7 @@ This module provides art-focused functions for Frame TV control:
 Power commands use the same KEY_POWER hold behavior as the Samsung Smart TV
 integration to turn the screen off while maintaining art mode.
 
-All TV operations use the async samsungtvws library and are native async.
+All TV operations use the async samsungframetv library and are native async.
 """
 from __future__ import annotations
 
@@ -28,24 +28,24 @@ from typing import Awaitable, Callable, Optional
 import aiohttp
 
 # VENDORING NOTE:
-# We import a local vendored copy of samsungtvws (v3.0.3) to avoid conflicts
-# with Home Assistant's built-in outdated version.
-# If functionality breaks due to TV firmware updates, check the upstream repo:
-# https://github.com/xchwarze/samsung-tv-ws-api
+# We import a local vendored copy of samsungframetv (v4.4.0, the successor to
+# samsungtvws) to avoid conflicts with Home Assistant's built-in samsungtvws.
+# Upstream: https://github.com/NickWaterton/samsung-tv-ws-api — see docs/VENDORING.md
+# for the local patches carried on top of it.
 try:
-    from . import samsungtvws
-    from .samsungtvws.async_art import SamsungTVAsyncArt
-    from .samsungtvws.async_remote import SamsungTVWSAsyncRemote
-    from .samsungtvws.async_rest import SamsungTVAsyncRest
-    from .samsungtvws.remote import SendRemoteKey
-    from .samsungtvws.exceptions import UnauthorizedError
+    from .samsungframetv import art_commands
+    from .samsungframetv.async_art import SamsungTVAsyncArt
+    from .samsungframetv.async_remote import SamsungTVWSAsyncRemote
+    from .samsungframetv.async_rest import SamsungTVAsyncRest
+    from .samsungframetv.remote import SendRemoteKey
+    from .samsungframetv.exceptions import UnauthorizedError
 except ImportError:
-    import samsungtvws
-    from samsungtvws.async_art import SamsungTVAsyncArt
-    from samsungtvws.async_remote import SamsungTVWSAsyncRemote
-    from samsungtvws.async_rest import SamsungTVAsyncRest
-    from samsungtvws.remote import SendRemoteKey
-    from samsungtvws.exceptions import UnauthorizedError
+    from samsungframetv import art_commands
+    from samsungframetv.async_art import SamsungTVAsyncArt
+    from samsungframetv.async_remote import SamsungTVWSAsyncRemote
+    from samsungframetv.async_rest import SamsungTVAsyncRest
+    from samsungframetv.remote import SendRemoteKey
+    from samsungframetv.exceptions import UnauthorizedError
 
 from .const import DEFAULT_PORT, DEFAULT_TIMEOUT
 
@@ -187,17 +187,59 @@ def set_token_directory(path: Path) -> None:
     _LOGGER.info("Token directory set to: %s", TOKEN_DIR)
 
 
-class _SamsungTVAsyncArtNoInit(SamsungTVAsyncArt):
-    """SamsungTVAsyncArt subclass that skips the blocking sync REST call in get_token().
+class _FrameArtClient(SamsungTVAsyncArt):
+    """Art client that treats a missing answer to select/delete as a failure.
 
-    SamsungTVAsyncArt.__init__ calls get_token() which instantiates SamsungTVWS (sync).
-    SamsungTVWS.__init__ immediately makes a blocking REST call (get_model_year()) that
-    blocks the event loop. Token handling for our use case is done via the token_file
-    parameter, which SamsungTVWSBaseConnection reads lazily, so get_token() is a no-op.
+    samsungframetv sends select_image and delete_image_list as "no_reply" requests
+    (some older TVs never answer them) and returns None on timeout.  Our Frames do
+    answer, so no answer means the command may not have happened; raise, as the
+    pre-4.x vendored copy did, so callers don't record a success (_last_art_ok) or
+    report a shuffle that never reached the TV.
     """
 
-    def get_token(self) -> None:  # type: ignore[override]
-        pass
+    async def select_image(self, content_id, category=None, show=True):
+        reply = await self._run(art_commands.select_image(content_id, category, show))
+        return self._check_reply(reply)
+
+    async def delete_list(self, content_ids):
+        reply = await self._run(art_commands.delete_list(content_ids))
+        return self._check_reply(reply)
+
+    # -- keep file I/O off the event loop (HA flags blocking open() calls) --------
+    # samsungframetv reads the token file and image files with plain open().  We
+    # load the token in an executor before connecting (load_token) and serve it from
+    # memory, and read local images in an executor and upload the bytes.
+
+    _cached_token: Optional[str] = None
+    _token_loaded = False
+
+    async def load_token(self) -> None:
+        """Read the token file in an executor so _get_token() needn't touch disk."""
+        loop = asyncio.get_running_loop()
+        self._cached_token = await loop.run_in_executor(None, super()._get_token)
+        self._token_loaded = True
+
+    def _get_token(self) -> Optional[str]:
+        if self._token_loaded:
+            return self._cached_token
+        return super()._get_token()
+
+    def _set_token(self, token: str) -> None:
+        self._cached_token = token
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            super()._set_token(token)
+            return
+        loop.run_in_executor(None, super()._set_token, token)
+
+    async def upload(self, file, *args, **kwargs):
+        if isinstance(file, str) and "://" not in file:
+            path = Path(file)
+            data = await asyncio.get_running_loop().run_in_executor(None, path.read_bytes)
+            kwargs.setdefault("file_type", path.suffix[1:] or "png")
+            return await super().upload(data, *args, **kwargs)
+        return await super().upload(file, *args, **kwargs)
 
 
 async def _ensure_token(ip: str, timeout: Optional[float] = None) -> None:
@@ -249,7 +291,7 @@ class TVConnectionManager:
 
     def __init__(self, ip: str) -> None:
         self.ip = ip
-        self._art = _SamsungTVAsyncArtNoInit(
+        self._art = _FrameArtClient(
             host=ip,
             port=DEFAULT_PORT,
             timeout=DEFAULT_TIMEOUT,
@@ -334,6 +376,11 @@ class TVConnectionManager:
             if self._art.is_alive():
                 return
             await _ensure_token(self.ip)
+            # We decide staleness ourselves (probe above); a fresh connection gets a
+            # clean slate rather than the library's fail-fast cooldown from earlier
+            # timeouts on the old one.
+            self._art.reset_art_service()
+            await self._art.load_token()
             original_timeout = self._art.timeout
             if timeout is not None:
                 self._art.timeout = timeout
@@ -481,9 +528,9 @@ async def _tcp_reachable(ip: str, port: int = DEFAULT_PORT, timeout: float = 1.5
 async def get_tv_model_year(ip: str) -> Optional[int]:
     """Return the TV model year as a 2-digit int (e.g. 24 for 2024) from the REST API.
 
-    Replicates the logic of SamsungTVRest.get_model_year() from the vendored samsungtvws
+    Replicates the logic of SamsungTVRest.get_model_year() from the vendored samsungframetv
     library using our async REST helper. The sync-only library version can't be called
-    directly from async code without an executor; if samsungtvws adds an async equivalent
+    directly from async code without an executor; if samsungframetv adds an async equivalent
     this function can be removed in favour of that.
 
     The 'device.model' field is a board/firmware identifier like '23_KANTSU2E_FTV_OS80'

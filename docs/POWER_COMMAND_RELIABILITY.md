@@ -148,8 +148,8 @@ packet is ignored until the TV has really fallen asleep.
   was awake.
 - **A visible wake re-checks that the file still exists.** The connectivity check can
   stall for over a minute against a TV that is falling asleep (vendored samsungtvws
-  3.0.5 waits for `ms.channel.connect`/`ms.channel.ready` with no timeout; 4.4.0 fixes
-  this). By then the manager add-on may have given up and deleted its file; waking the
+  3.0.5 waited for `ms.channel.connect`/`ms.channel.ready` with no timeout; fixed by the
+  4.4.0 bump on 2026-12-14). By then the manager add-on may have given up and deleted its file; waking the
   TV for that upload only lit the screen for nothing (2026-12-05 21:10:51).
 
 `tv_on()` still sends two packets for visible wakes. That works, since the first

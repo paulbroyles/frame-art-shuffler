@@ -6,11 +6,10 @@ Copyright (C) 2019 DSR! <xchwarze@gmail.com>
 SPDX-License-Identifier: LGPL-3.0
 """
 
+import asyncio
 from asyncio import Future, TimeoutError as AsyncioTimeoutError
 import logging
 from typing import Any, Dict, List, Optional, Set
-
-import async_timeout
 
 from . import async_connection, remote, rest
 from .event import ED_INSTALLED_APP_EVENT, parse_installed_app
@@ -50,7 +49,7 @@ class SamsungTVWSAsyncRemote(async_connection.SamsungTVWSAsyncConnection):
         await self.send_command(remote.ChannelEmitCommand.get_installed_app())
 
         try:
-            async with async_timeout.timeout(self.timeout):
+            async with asyncio.timeout(self.timeout):  # vendored: was async_timeout
                 response = await app_list_future
         except AsyncioTimeoutError as err:
             _LOGGING.debug("Failed to get app list: %s", err)

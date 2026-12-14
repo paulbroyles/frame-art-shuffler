@@ -37,7 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from custom_components.frame_art_shuffler.samsungtvws.art import SamsungTVArt
+from custom_components.frame_art_shuffler.samsungframetv.art import SamsungTVArt
 from custom_components.frame_art_shuffler.frame_tv import (
     set_art_on_tv_deleteothers,
     FrameArtError,

@@ -46,7 +46,7 @@ python scripts/frame_tv_cli.py <TV_IP> brightness 5
 ### Core Components
 
 - **`__init__.py`** - Integration setup, service registration, service handlers
-- **`frame_tv.py`** - Samsung TV WebSocket client (synchronous; uses vendored samsungtvws)
+- **`frame_tv.py`** - Samsung TV WebSocket client (async; uses vendored samsungframetv)
 - **`config_flow.py`** - UI flows for adding/editing/deleting TVs
 - **`config_entry.py`** - Config storage helpers; access TV data via `get_tv_config(entry, tv_id)`
 - **`shuffle.py`** - Shuffle engine with tag weighting (image-level or tag-level)
@@ -99,7 +99,7 @@ Always `.copy()` nested dicts before calling `async_update_entry()`.
 
 ### Vendored Dependency
 
-`samsungtvws` v3.0.3 is vendored in `custom_components/frame_art_shuffler/samsungtvws/` to avoid conflicts with HA's bundled version. See `docs/VENDORING.md`.
+`samsungframetv` v4.4.0 (successor to `samsungtvws`) is vendored in `custom_components/frame_art_shuffler/samsungframetv/` to avoid conflicts with HA's bundled `samsungtvws`. Local patches and update steps: `docs/VENDORING.md`.
 
 ## Key Documentation
 
