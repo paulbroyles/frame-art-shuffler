@@ -18,6 +18,7 @@ CONF_EXCLUDE_TAGS = "exclude_tags"
 CONF_SHUFFLE_FREQUENCY = "shuffle_frequency_minutes"
 CONF_NEXT_SHUFFLE_TIME = "next_shuffle_time"
 CONF_ENABLE_AUTO_SHUFFLE = "enable_auto_shuffle"
+CONF_WAKE_TO_STAGE = "wake_to_stage"
 CONF_TV_ID = "tv_id"
 CONF_MOTION_SENSOR = "motion_sensor"  # Deprecated: use CONF_MOTION_SENSORS
 CONF_MOTION_SENSORS = "motion_sensors"

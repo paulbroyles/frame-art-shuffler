@@ -169,10 +169,12 @@ class FrameArtUploadError(FrameArtError):
 
 
 class FrameArtDeepSleepError(FrameArtUploadError):
-    """Raised when the TV enters deep sleep during an upload.
+    """Raised when the TV is, or goes, into deep sleep during a silent operation.
 
-    Retrying immediately is pointless — the caller should wait for the TV to
-    wake (user turns it on, or WoL) before attempting another upload.
+    Raised mid-upload when REST goes dark, and up front when a silent (screen_on=False)
+    operation finds the TV asleep — silent operations never send Wake-on-LAN, because
+    any magic packet lights the screen. Retrying immediately is pointless; the caller
+    should wait for the screen to come on.
     """
 
 
@@ -227,38 +229,6 @@ async def _ensure_token(ip: str, timeout: Optional[float] = None) -> None:
     except Exception as err:
         _LOGGER.warning("Handshake attempt failed: %s", err)
         # Continue anyway — art channel open will fail with a clear error if token is truly needed
-
-
-class _AsyncFrameTVArtSession:
-    """Async context manager for Samsung TV art channel WebSocket operations.
-
-    Used internally by tv_network_wake() for short-lived probe connections.
-    Most callers should use TVConnectionManager for persistent connections.
-    """
-
-    def __init__(self, ip: str, timeout: Optional[float] = None) -> None:
-        self.ip = ip
-        self._timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
-        _LOGGER.debug("Using token path: %s (exists: %s)", _token_path(ip), _token_path(ip).exists())
-        self._art = _SamsungTVAsyncArtNoInit(
-            host=ip,
-            port=DEFAULT_PORT,
-            timeout=self._timeout,
-            token_file=str(_token_path(ip)),
-            name="FrameArtShuffler",
-        )
-
-    @property
-    def art(self) -> SamsungTVAsyncArt:
-        return self._art
-
-    async def __aenter__(self) -> "_AsyncFrameTVArtSession":
-        await _ensure_token(self.ip, self._timeout)
-        await self._art.open()
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        await self._art.close()
 
 
 class TVConnectionManager:
@@ -492,8 +462,7 @@ async def _tcp_reachable(ip: str, port: int = DEFAULT_PORT, timeout: float = 1.5
     """Quick TCP reachability check without a full HTTP request.
 
     Used as a fallback when the REST API fails unexpectedly — if TCP connects,
-    the TV's network interface is up and we must not send WoL (which would act
-    as a second packet and wake the screen).
+    the TV's network interface is up, so it is not in deep sleep.
     """
     try:
         _, writer = await asyncio.wait_for(
@@ -539,13 +508,14 @@ async def _ensure_tv_reachable(
     pre_network_awake: bool = False,
     connect_timeout: float = 4,
 ) -> None:
-    """Ensure TV is reachable, using WoL if needed.
+    """Ensure TV is reachable, using WoL only when the screen may be lit.
 
-    Tries a fast connectivity check first. If the TV is unreachable and a
-    mac_address is provided, sends Wake-on-LAN:
-    - screen_on=True: full two-packet wake (tv_on) that turns on the screen
-    - screen_on=False: single-packet wake (tv_network_wake) that keeps screen off,
-      but only if pre_network_awake is False (to avoid waking the screen)
+    Tries a fast connectivity check first. If the TV is unreachable:
+    - screen_on=True: wake it with tv_on (needs mac_address); the screen lights.
+    - screen_on=False: never send WoL. One magic packet lights a sleeping Frame's
+      screen (measured on our TV, see docs/POWER_COMMAND_RELIABILITY.md), so there is
+      no silent wake. If REST said the network was awake (pre_network_awake), return
+      and let the caller retry the connection; otherwise raise FrameArtDeepSleepError.
 
     Raises FrameArtConnectionError if the TV cannot be reached.
     """
@@ -554,25 +524,27 @@ async def _ensure_tv_reachable(
         await client.ensure_connected(timeout=connect_timeout)
         return
     except Exception:
-        if not mac_address:
-            raise FrameArtConnectionError(
-                f"TV {ip} is unreachable and no MAC address provided for WoL"
-            )
+        pass
 
-    # TV unreachable — attempt WoL
-    if screen_on:
-        await tv_on(ip, mac_address, client=client)
-        await client.ensure_connected()
-    else:
+    if not screen_on:
         if pre_network_awake:
             _LOGGER.debug(
-                "_ensure_tv_reachable: network already awake for %s, skipping WoL", ip,
+                "_ensure_tv_reachable: network awake for %s, retrying without WoL", ip,
             )
-        else:
-            _LOGGER.info(
-                "_ensure_tv_reachable: waking network for %s (screen stays off)", ip,
-            )
-            await tv_network_wake(mac_address, ip, client=client)
+            return
+        _LOGGER.info(
+            "_ensure_tv_reachable: %s is asleep — not waking it for a silent operation", ip,
+        )
+        raise FrameArtDeepSleepError(
+            f"TV {ip} is asleep; silent operations do not wake it"
+        )
+
+    if not mac_address:
+        raise FrameArtConnectionError(
+            f"TV {ip} is unreachable and no MAC address provided for WoL"
+        )
+    await tv_on(ip, mac_address, client=client)
+    await client.ensure_connected()
 
 
 async def _upload_detecting_deep_sleep(art, file_path: str, matte: str, ip: str, timeout: int = 120):
@@ -645,9 +617,8 @@ async def set_art_on_tv_deleteothers(
     """Upload art to the Frame TV, mirror test script behaviour, and return content_id.
 
     When screen_on=False the TV screen is left off throughout the operation:
-    - Wake-on-LAN (if needed) sends only a single packet to bring the TV to
-      "network awake, screen off" standby rather than the two-packet sequence
-      that lights up the screen.
+    - No Wake-on-LAN is sent. A TV in deep sleep raises FrameArtDeepSleepError,
+      because any magic packet lights the screen.
     - Art mode is not forced on (skips KEY_POWER toggle to avoid waking screen).
     - The uploaded image is selected with show=False so it becomes the active art
       for the next time the screen turns on, without activating the display now.
@@ -672,11 +643,10 @@ async def set_art_on_tv_deleteothers(
             f"Art file {file_path.name} is {size_mb:.2f} MB; maximum supported size is 5.00 MB"
         )
 
-    # For screen_on=False (Shuffle Silently): check REST state BEFORE any WoL or WebSocket activity.
+    # For screen_on=False (silent shuffle): check REST state BEFORE any WebSocket activity.
     # This gives us two pieces of information:
-    # 1. pre_network_awake: is the TV's network interface already up?
-    #    If yes, sending WoL would act as the "second packet" of the two-packet sequence
-    #    and wake the screen — so we must skip WoL when network is already awake.
+    # 1. pre_network_awake: is the TV's network interface already up? If not, the TV is
+    #    in deep sleep and a silent operation gives up rather than waking it.
     # 2. pre_screen_on: was the screen physically on before the upload started?
     #    Used at display time to decide whether to show the art (screen was on) or
     #    stage it silently for the next screen wake (screen was off).
@@ -719,29 +689,34 @@ async def set_art_on_tv_deleteothers(
                 f"The stale token has been deleted — please try again to re-pair."
             ) from err
         except Exception as err:
-            # If we have a MAC address, try to wake the TV
-            if mac_address:
-                _log_progress(f"Art WebSocket unreachable. Checking whether WoL is needed...")
+            if not screen_on:
+                # Silent operation: never wake the TV, since any magic packet lights
+                # the screen. If REST said the network is up, let the upload loop
+                # retry the connection; otherwise give up now.
+                if pre_network_awake:
+                    _log_progress(f"Art WebSocket unreachable but network awake — retrying without WoL.")
+                else:
+                    _log_progress(f"TV is asleep — not waking it for a silent operation.")
+                    _log_progress(f"***** CONNECTION FAILED *****")
+                    raise FrameArtDeepSleepError(
+                        f"TV {ip} is asleep; silent operations do not wake it"
+                    ) from err
+            elif mac_address:
+                _log_progress(f"Art WebSocket unreachable. Waking TV...")
+                # The connectivity check can stall for a long time against a TV that
+                # is falling asleep; by then the requester (e.g. the manager add-on)
+                # may have given up and deleted the file. Don't light the screen for
+                # an upload that can no longer happen.
+                if not file_path.exists():
+                    raise FrameArtUploadError(
+                        f"Art file {file_path.name} was removed while waiting for the TV; not waking it"
+                    ) from err
                 try:
-                    if screen_on:
-                        # Full two-packet WoL: wakes network interface then turns on screen
-                        await tv_on(ip, mac_address, client=client)
-                        _log_progress(f"Wake sequence complete. Retrying connection...")
-                        # Retry connectivity check after full wake using the persistent connection
-                        await client.ensure_connected()
-                        await client.art.get_artmode()
-                    else:
-                        # Single-packet WoL: brings TV to network-awake state, screen stays off.
-                        # BUT only send WoL if the network interface is not already awake.
-                        # If it is awake, a WoL packet would act as the "second packet"
-                        # in the two-packet sequence and wake the screen.
-                        if pre_network_awake:
-                            _log_progress(f"Network interface already awake — skipping WoL to avoid waking screen.")
-                        else:
-                            _log_progress(f"Waking network interface (screen will stay off)...")
-                            await tv_network_wake(mac_address, ip, client=client)
-                            _log_progress(f"TV network-awake. Proceeding with upload (screen off).")
-
+                    await tv_on(ip, mac_address, client=client)
+                    _log_progress(f"Wake sequence complete. Retrying connection...")
+                    # Retry connectivity check after full wake using the persistent connection
+                    await client.ensure_connected()
+                    await client.art.get_artmode()
                 except Exception as wake_err:
                     # If wake or retry failed, fall through to error
                     _log_progress(f"Wake attempt failed or TV still unreachable: {wake_err}")
@@ -989,9 +964,9 @@ async def upload_to_tv_only(
     and applies the matte, but does NOT call select_image, does NOT delete other
     images, and does NOT apply photo filters (filter is applied at select time).
 
-    If the TV is in deep sleep and a mac_address is provided, a single-packet
-    WoL is sent to bring the network interface up (screen stays off).  The
-    function then polls for art channel readiness before uploading.
+    Never wakes the TV: if it is in deep sleep this raises FrameArtDeepSleepError,
+    because any Wake-on-LAN packet lights the screen.  Callers stage only while the
+    screen is on (see shuffle._async_pre_upload_next).
 
     Returns the content_id of the uploaded image.
     Raises FrameArtConnectionError if the TV cannot be reached.
@@ -1096,9 +1071,9 @@ async def select_and_cleanup(
     identified by content_id must already exist on the TV (from a prior
     upload_to_tv_only call).
 
-    When screen_on=False and the TV is in deep sleep, a single-packet WoL is
-    sent to bring the network up (screen stays off), then select_image is
-    called with show=False.
+    When screen_on=False the TV is never woken: if it is in deep sleep this raises
+    FrameArtDeepSleepError; otherwise select_image is called with show=False
+    (or show=True if the screen was already on).
 
     keep_content_ids specifies which content_ids to keep during cleanup.
     If not provided, only the selected content_id is kept.
@@ -1322,9 +1297,9 @@ async def _check_rest_state(ip: str, timeout: float = 3.0) -> tuple:
     - "REST responded but screen off" → (True, False): network awake, screen dark
     - "REST did not respond"          → (False, False): TV in deep sleep
 
-    This is used before sending Wake-on-LAN to determine whether the network
-    interface needs waking. Sending WoL to a TV whose network is already awake
-    can act as the "second packet" of the two-packet sequence, waking the screen.
+    Silent operations use this to tell a TV that is only in standby (which they can
+    still reach) from one in deep sleep (which they will not wake, since any
+    Wake-on-LAN packet lights the screen).
     """
     data = await _rest_device_info(ip, timeout)
     if data is None:
@@ -1342,57 +1317,6 @@ async def _check_rest_state(ip: str, timeout: float = 3.0) -> tuple:
         return network_awake, False
     power_on = data.get("device", {}).get("PowerState", "off") == "on"
     return True, power_on
-
-
-async def tv_network_wake(mac_address: str, ip: str, *, client: Optional["TVConnectionManager"] = None, timeout: int = 45) -> bool:
-    """Bring Frame TV to network-awake state via a single Wake-on-LAN packet.
-
-    This sends ONLY the first WoL packet, which wakes the network interface and
-    moves the TV into "network awake, screen off" standby. The screen does NOT
-    turn on.
-
-    Compare to tv_on(), which sends two WoL packets — the second one turns on the
-    screen. Use this function when you want to upload or change art while keeping
-    the screen off (e.g., during auto-shuffle while the TV is sleeping).
-
-    When a TVConnectionManager client is provided, its persistent connection is
-    reused for the reachability poll. Otherwise a short-lived connection is opened
-    on each poll iteration.
-
-    Polls the art WebSocket until the TV responds or the timeout expires.
-    Returns True when the TV is reachable.
-    Raises FrameArtConnectionError if the TV does not respond within the timeout.
-    """
-    _send_wake_on_lan(mac_address)
-    _LOGGER.info(
-        "Wake-on-LAN packet sent to %s (single packet — network wake only, screen stays off)",
-        mac_address,
-    )
-
-    loop = asyncio.get_event_loop()
-    deadline = loop.time() + timeout
-    poll_interval = 3
-    while loop.time() < deadline:
-        await asyncio.sleep(poll_interval)
-        try:
-            if client is not None:
-                await client.ensure_connected(timeout=4)
-            else:
-                async with _AsyncFrameTVArtSession(ip, timeout=4) as session:
-                    await session.art.get_artmode()
-            _LOGGER.info("TV %s is now network-reachable (screen off)", ip)
-            return True
-        except UnauthorizedError:
-            # Token rejected — TV is reachable but we have auth issues.
-            # Treat as reachable so the upload loop can try (or fail with a clear error).
-            _LOGGER.info("TV %s is network-reachable (token rejected, screen off)", ip)
-            return True
-        except Exception:
-            pass  # Not yet reachable; keep polling
-
-    raise FrameArtConnectionError(
-        f"TV {ip} did not become network-reachable within {timeout}s after Wake-on-LAN"
-    )
 
 
 async def tv_on(ip: str, mac_address: str, *, client: Optional["TVConnectionManager"] = None) -> bool:

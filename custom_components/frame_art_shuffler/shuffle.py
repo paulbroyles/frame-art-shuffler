@@ -27,6 +27,7 @@ from .config_entry import (
     get_tv_config,
 )
 from .const import (
+    CONF_WAKE_TO_STAGE,
     CONF_CALENDAR_SUPPRESS_MOODS,
     CONF_MOOD_OVERRIDES,
     CONF_MOOD_OVERRIDE_EXPIRY,
@@ -641,6 +642,18 @@ async def _async_fast_path_shuffle(
     return True
 
 
+def _screen_known_on(entry_data: dict[str, Any], tv_id: str) -> bool:
+    """True only when the last screen poll saw the screen on (REST PowerState 'on').
+
+    The TV goes from screen-off to deep sleep in roughly 20-25 s, and no Wake-on-LAN
+    packet can bring it back without lighting the screen (see
+    docs/POWER_COMMAND_RELIABILITY.md).  Anything that needs to upload therefore only
+    runs while the screen is known to be on.
+    """
+    status = entry_data.get("tv_status_cache", {}).get(tv_id, {})
+    return status.get("screen_on") is True
+
+
 async def _async_pre_upload_next(
     hass: HomeAssistant,
     entry: Any,
@@ -649,14 +662,18 @@ async def _async_pre_upload_next(
 ) -> None:
     """Background task: select and pre-upload the next image for fast-path shuffle.
 
-    Runs after each shuffle completes.  Stores the result in
+    Runs after each shuffle completes, and again when the screen comes on if nothing
+    is staged (see async_stage_on_screen_on).  Stores the result in
     entry_data["staged_images"][tv_id] for use by the next shuffle.
+
+    Staging only happens while the screen is on.  A shuffle that runs at screen-off
+    (the Shuffle button, pressed by an automation as the screen turns off) defers its
+    staging to the next screen-on instead of racing the TV into deep sleep.
     """
     tv_config = get_tv_config(entry, tv_id)
     if not tv_config:
         return
     tv_name = tv_config.get("name", tv_id)
-    tv_mac = tv_config.get("mac")
 
     # Abort if a full upload is already running for this TV.  Pre-upload uses the
     # same TVConnectionManager as the full-path shuffle — concurrent WebSocket
@@ -664,6 +681,53 @@ async def _async_pre_upload_next(
     if tv_id in entry_data.get("upload_in_progress", set()):
         _LOGGER.debug("pre-upload: skipping for %s — upload already in progress", tv_name)
         return
+
+    if not _screen_known_on(entry_data, tv_id):
+        _LOGGER.debug("pre-upload: deferred for %s until the screen is on", tv_name)
+        return
+
+    # One pre-upload per TV at a time: a reshuffle's own pre-upload and the
+    # screen-on staging hook can otherwise start together on the same connection.
+    running = entry_data.setdefault("pre_upload_running", set())
+    if tv_id in running:
+        _LOGGER.debug("pre-upload: skipping for %s — a pre-upload is already running", tv_name)
+        return
+    running.add(tv_id)
+    try:
+        await _async_pre_upload_next_inner(hass, entry, tv_id, entry_data, tv_config)
+    finally:
+        running.discard(tv_id)
+
+
+def async_stage_on_screen_on(hass: HomeAssistant, entry: Any, tv_id: str) -> None:
+    """Called when the screen poll sees the screen turn on.
+
+    If nothing usable is staged (deferred at screen-off, an earlier pre-upload failed,
+    or the tagset changed), stage the next image now, while the TV is awake.
+    """
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    staged = entry_data.get("staged_images", {}).get(tv_id)
+    if staged:
+        tagset_cache = entry_data.get("tagset_cache")
+        tagsets = (tagset_cache.get_all() or None) if tagset_cache else None
+        if staged.get("tagset_fingerprint") == get_tagset_fingerprint(entry, tv_id, tagsets=tagsets):
+            return
+    hass.async_create_task(
+        _async_pre_upload_next(hass, entry, tv_id, entry_data),
+        f"pre-upload-screen-on-{tv_id}",
+    )
+
+
+async def _async_pre_upload_next_inner(
+    hass: HomeAssistant,
+    entry: Any,
+    tv_id: str,
+    entry_data: dict[str, Any],
+    tv_config: dict[str, Any],
+) -> None:
+    """Body of _async_pre_upload_next, run once its guards have passed."""
+    tv_name = tv_config.get("name", tv_id)
+    tv_mac = tv_config.get("mac")
 
     _LOGGER.debug("pre-upload: starting for %s", tv_name)
 
@@ -912,6 +976,25 @@ async def _async_shuffle_tv_inner(
                 tv_name, staged.get("tagset_fingerprint"), current_fingerprint,
             )
             staged_images.pop(tv_id, None)
+
+    # A silent shuffle with nothing staged would need a full fetch and upload. With the
+    # screen off that races the TV into deep sleep and can only be won by waking it,
+    # which lights the screen.  By default, skip; the next image is staged when the
+    # screen comes on, so the next silent shuffle takes the fast path.  With the
+    # per-TV "Wake to Stage" switch on, wake the TV visibly and do the full upload
+    # instead, so the right image is ready even if the TV is next turned on by hand.
+    if not screen_on and not _screen_known_on(entry_data, tv_id):
+        if tv_config.get(CONF_WAKE_TO_STAGE, False):
+            message = "Waking TV to shuffle: screen is off and no image is staged"
+            _LOGGER.info("%s for %s (Wake to Stage is on)", message, tv_name)
+            log_activity(hass, entry.entry_id, tv_id, "shuffle_wake", message)
+            screen_on = True
+        else:
+            message = "Shuffle skipped: screen is off and no image is staged"
+            _LOGGER.info("%s for %s (will stage when the screen comes on)", message, tv_name)
+            log_activity(hass, entry.entry_id, tv_id, "shuffle_skipped", message)
+            _notify("skipped", message)
+            return False
 
     if skip_if_screen_off:
         status_cache = entry_data.get("tv_status_cache", {})

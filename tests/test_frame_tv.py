@@ -200,3 +200,126 @@ class TestProgressLogOffload:
             with patch.object(frame_tv._LOGGER, "info") as mock_info:
                 frame_tv._log_progress("hello")
         mock_info.assert_called_once_with("hello")
+
+
+# ---------------------------------------------------------------------------
+# Silent operations never wake the TV (2026-12-13)
+#
+# One magic packet lights a sleeping Frame's screen (measured on our TV: the TV
+# sent art_mode_changed/on 2.5 s after the single "network wake only" packet, and
+# the screen-off poll fired ~5 min later). So a silent (screen_on=False) operation
+# that finds the TV in deep sleep must give up instead of sending Wake-on-LAN.
+# ---------------------------------------------------------------------------
+
+_FT = "custom_components.frame_art_shuffler.frame_tv"
+
+
+def _unreachable_client(ip=_IP, side_effect=None):
+    client = MagicMock()
+    client.ip = ip
+    client.ensure_connected = AsyncMock(side_effect=side_effect or OSError("timed out"))
+    return client
+
+
+def _token_exists():
+    token = MagicMock()
+    token.exists.return_value = True
+    return MagicMock(return_value=token)
+
+
+class TestEnsureTvReachableSilent:
+    def test_silent_deep_sleep_raises_without_wol(self):
+        from custom_components.frame_art_shuffler.frame_tv import _ensure_tv_reachable
+
+        async def _run():
+            client = _unreachable_client()
+            with patch(f"{_FT}.tv_on", new=AsyncMock()) as mock_on, \
+                 patch(f"{_FT}._send_wake_on_lan") as mock_wol:
+                with pytest.raises(FrameArtDeepSleepError):
+                    await _ensure_tv_reachable(
+                        client, mac_address="aa:bb", screen_on=False, pre_network_awake=False,
+                    )
+            mock_on.assert_not_called()
+            mock_wol.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_silent_network_awake_returns_without_wol(self):
+        """REST says the network is up: let the caller retry the connection, no packet."""
+        from custom_components.frame_art_shuffler.frame_tv import _ensure_tv_reachable
+
+        async def _run():
+            client = _unreachable_client()
+            with patch(f"{_FT}.tv_on", new=AsyncMock()) as mock_on, \
+                 patch(f"{_FT}._send_wake_on_lan") as mock_wol:
+                await _ensure_tv_reachable(
+                    client, mac_address="aa:bb", screen_on=False, pre_network_awake=True,
+                )
+            mock_on.assert_not_called()
+            mock_wol.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_visible_operation_still_wakes(self):
+        from custom_components.frame_art_shuffler.frame_tv import _ensure_tv_reachable
+
+        async def _run():
+            client = _unreachable_client()
+            client.ensure_connected = AsyncMock(side_effect=[OSError("asleep"), None])
+            with patch(f"{_FT}.tv_on", new=AsyncMock()) as mock_on:
+                await _ensure_tv_reachable(client, mac_address="aa:bb", screen_on=True)
+            mock_on.assert_awaited_once()
+
+        asyncio.run(_run())
+
+
+class TestSetArtSilentNeverWakes:
+    def test_silent_upload_to_sleeping_tv_raises_without_wol(self, tmp_path):
+        from custom_components.frame_art_shuffler.frame_tv import set_art_on_tv_deleteothers
+
+        art = tmp_path / "art.jpg"
+        art.write_bytes(b"\xff\xd8 fake jpeg")
+
+        async def _run():
+            client = _unreachable_client()
+            with patch(f"{_FT}._token_path", new=_token_exists()), \
+                 patch(f"{_FT}._check_rest_state", new=AsyncMock(return_value=(False, False))), \
+                 patch(f"{_FT}._log_file_details"), \
+                 patch(f"{_FT}.tv_on", new=AsyncMock()) as mock_on, \
+                 patch(f"{_FT}._send_wake_on_lan") as mock_wol:
+                with pytest.raises(FrameArtDeepSleepError):
+                    await set_art_on_tv_deleteothers(
+                        client, str(art), mac_address="aa:bb", screen_on=False,
+                    )
+            mock_on.assert_not_called()
+            mock_wol.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_visible_wake_skipped_when_file_removed_while_waiting(self, tmp_path):
+        """The 2026-12-05 21:10 case: the requester gave up and deleted the file while
+        the connectivity check stalled. Don't light the screen for a dead upload."""
+        from custom_components.frame_art_shuffler.frame_tv import (
+            FrameArtUploadError,
+            set_art_on_tv_deleteothers,
+        )
+
+        art = tmp_path / "art_pending.jpg"
+        art.write_bytes(b"\xff\xd8 fake jpeg")
+
+        async def _stall_then_fail(*args, **kwargs):
+            art.unlink()  # the manager deletes its file while we wait
+            raise OSError("timed out during opening handshake")
+
+        async def _run():
+            client = _unreachable_client(side_effect=_stall_then_fail)
+            with patch(f"{_FT}._token_path", new=_token_exists()), \
+                 patch(f"{_FT}._log_file_details"), \
+                 patch(f"{_FT}.tv_on", new=AsyncMock()) as mock_on:
+                with pytest.raises(FrameArtUploadError, match="removed while waiting"):
+                    await set_art_on_tv_deleteothers(
+                        client, str(art), mac_address="aa:bb", screen_on=True,
+                    )
+            mock_on.assert_not_called()
+
+        asyncio.run(_run())

@@ -168,6 +168,7 @@ class TestTagsetCacheStartupRace:
         entry_data = {
             "tagset_cache": tagset_cache,
             "staged_images": {},
+            "tv_status_cache": {"tv1": {"screen_on": True}},  # staging needs the screen on
             "shuffle_cache": {},
             "art_clients": {"tv1": MagicMock()},
             "artwork_sensors": {"tv1": MagicMock()},
@@ -292,6 +293,7 @@ class TestPreUploadPipeline:
         entry_data = {
             "tagset_cache": tagset_cache,
             "staged_images": {},
+            "tv_status_cache": {"tv1": {"screen_on": True}},  # staging needs the screen on
             "shuffle_cache": {},
             "art_clients": {"tv1": MagicMock()},
             "artwork_sensors": {"tv1": MagicMock()},
@@ -329,6 +331,7 @@ class TestPreUploadPipeline:
         entry_data = {
             "tagset_cache": tagset_cache,
             "staged_images": {},
+            "tv_status_cache": {"tv1": {"screen_on": True}},  # staging needs the screen on
             "shuffle_cache": {},
             "art_clients": {"tv1": MagicMock()},
             "artwork_sensors": {"tv1": MagicMock()},
@@ -368,6 +371,7 @@ class TestPreUploadPipeline:
         entry_data = {
             "tagset_cache": tagset_cache,
             "staged_images": {},
+            "tv_status_cache": {"tv1": {"screen_on": True}},  # staging needs the screen on
             "shuffle_cache": {},
         }
 
@@ -1712,3 +1716,193 @@ class TestAsyncGuardedUpload:
                     await async_guarded_upload(hass, entry, "tv1", "upload", _hang)
 
         asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Silent shuffles at screen-off, and staging deferred to screen-on (2026-12-13)
+#
+# An automation presses the (always silent) Shuffle button the instant the screen
+# goes off. The TV reaches deep sleep ~20-25 s later, and no magic packet wakes it
+# without lighting the screen. So: a silent shuffle with nothing staged skips, and
+# staging only runs while the screen is on, catching up on the next screen-on.
+# ---------------------------------------------------------------------------
+
+class TestSilentShuffleAtScreenOff:
+    def _run_inner(self, entry_data, *, screen_on, wake_to_stage=None):
+        from custom_components.frame_art_shuffler.shuffle import _async_shuffle_tv_inner
+
+        entry = _make_entry()
+        tv_config = entry.data["tvs"]["tv1"]
+        if wake_to_stage is not None:
+            tv_config["wake_to_stage"] = wake_to_stage
+        hass = _make_hass(entry_data=entry_data)
+        select = AsyncMock(return_value=(None, 0, None, 0, False))
+
+        async def _run():
+            with (
+                patch("custom_components.frame_art_shuffler.shuffle._async_select_image", new=select),
+                patch("custom_components.frame_art_shuffler.shuffle.log_activity") as act,
+            ):
+                result = await _async_shuffle_tv_inner(
+                    hass, entry, "tv1", tv_config, "Test TV",
+                    "button", False, lambda s, m: None, screen_on=screen_on,
+                )
+                return result, act
+
+        result, act = asyncio.run(_run())
+        return result, select, act
+
+    def _entry_data(self, screen_state):
+        return {
+            "tagset_cache": _LoadedTagsetCache(_TAGSETS),
+            "staged_images": {},
+            "shuffle_cache": {},
+            "art_clients": {"tv1": MagicMock()},
+            "tv_status_cache": {"tv1": {"screen_on": screen_state}},
+        }
+
+    def test_silent_shuffle_with_nothing_staged_skips_when_screen_off(self):
+        result, select, act = self._run_inner(self._entry_data(False), screen_on=False)
+        assert result is False
+        select.assert_not_called()
+        assert act.call_args[0][3] == "shuffle_skipped"
+
+    def test_silent_shuffle_skips_when_screen_state_unknown(self):
+        result, select, _ = self._run_inner(self._entry_data(None), screen_on=False)
+        assert result is False
+        select.assert_not_called()
+
+    def test_silent_shuffle_takes_full_path_when_screen_on(self):
+        """Screen on means the TV is awake: a silent full upload is safe."""
+        _, select, _ = self._run_inner(self._entry_data(True), screen_on=False)
+        select.assert_called_once()
+
+    def test_visible_shuffle_unaffected_by_screen_state(self):
+        _, select, _ = self._run_inner(self._entry_data(False), screen_on=True)
+        select.assert_called_once()
+
+    def test_wake_to_stage_off_still_skips(self):
+        result, select, _ = self._run_inner(
+            self._entry_data(False), screen_on=False, wake_to_stage=False,
+        )
+        assert result is False
+        select.assert_not_called()
+
+    def test_wake_to_stage_on_wakes_instead_of_skipping(self):
+        """Opt-in: nothing staged + screen off → visible-wake full shuffle."""
+        _, select, act = self._run_inner(
+            self._entry_data(False), screen_on=False, wake_to_stage=True,
+        )
+        select.assert_called_once()
+        events = [c[0][3] for c in act.call_args_list]
+        assert "shuffle_wake" in events
+        assert "shuffle_skipped" not in events
+
+    def test_wake_to_stage_uploads_with_screen_on(self):
+        """The woken shuffle must send with screen_on=True, or it would not wake the TV."""
+        from custom_components.frame_art_shuffler.shuffle import _async_shuffle_tv_inner
+
+        entry = _make_entry()
+        tv_config = entry.data["tvs"]["tv1"]
+        tv_config["wake_to_stage"] = True
+        hass = _make_hass(entry_data=self._entry_data(False))
+        send = AsyncMock(return_value=False)
+
+        async def _run():
+            with (
+                patch(
+                    "custom_components.frame_art_shuffler.shuffle._async_select_image",
+                    new=AsyncMock(return_value=_WEB_SOURCE_SELECT_RESULT),
+                ),
+                patch("custom_components.frame_art_shuffler.shuffle._async_web_source_send", new=send),
+                patch("custom_components.frame_art_shuffler.shuffle.log_activity"),
+            ):
+                await _async_shuffle_tv_inner(
+                    hass, entry, "tv1", tv_config, "Test TV",
+                    "button", False, lambda s, m: None, screen_on=False,
+                )
+
+        asyncio.run(_run())
+        send.assert_called_once()
+        assert send.call_args.kwargs["screen_on"] is True
+
+
+class TestPreUploadDeferral:
+    def _entry_data(self, screen_state):
+        return {
+            "tagset_cache": _LoadedTagsetCache(_TAGSETS),
+            "staged_images": {},
+            "shuffle_cache": {},
+            "art_clients": {"tv1": MagicMock()},
+            "tv_status_cache": {"tv1": {"screen_on": screen_state}},
+        }
+
+    def _run(self, entry_data, select):
+        from custom_components.frame_art_shuffler.shuffle import _async_pre_upload_next
+
+        async def _go():
+            with (
+                patch("custom_components.frame_art_shuffler.shuffle._async_select_image", new=select),
+                patch(
+                    "custom_components.frame_art_shuffler.shuffle._async_web_source_send",
+                    new=AsyncMock(return_value=_WEB_SOURCE_SEND_RESULT),
+                ),
+            ):
+                await _async_pre_upload_next(_make_hass(), _make_entry(), "tv1", entry_data)
+
+        asyncio.run(_go())
+
+    def test_deferred_while_screen_off(self):
+        entry_data = self._entry_data(False)
+        select = AsyncMock(return_value=_WEB_SOURCE_SELECT_RESULT)
+        self._run(entry_data, select)
+        select.assert_not_called()
+        assert "tv1" not in entry_data["staged_images"]
+
+    def test_runs_while_screen_on(self):
+        entry_data = self._entry_data(True)
+        self._run(entry_data, AsyncMock(return_value=_WEB_SOURCE_SELECT_RESULT))
+        assert entry_data["staged_images"]["tv1"]["content_id"] == "MY_F0001"
+
+    def test_second_concurrent_pre_upload_is_skipped(self):
+        entry_data = self._entry_data(True)
+        entry_data["pre_upload_running"] = {"tv1"}
+        select = AsyncMock(return_value=_WEB_SOURCE_SELECT_RESULT)
+        self._run(entry_data, select)
+        select.assert_not_called()
+
+    def test_running_marker_cleared_even_on_error(self):
+        entry_data = self._entry_data(True)
+        self._run(entry_data, AsyncMock(side_effect=RuntimeError("manager down")))
+        assert "tv1" not in entry_data.get("pre_upload_running", set())
+
+
+class TestStageOnScreenOn:
+    def _call(self, staged):
+        from custom_components.frame_art_shuffler.shuffle import async_stage_on_screen_on
+
+        entry_data = {
+            "tagset_cache": _LoadedTagsetCache(_TAGSETS),
+            "staged_images": {"tv1": staged} if staged else {},
+        }
+        hass = _make_hass(entry_data=entry_data)
+        with patch(
+            "custom_components.frame_art_shuffler.shuffle._async_pre_upload_next",
+            new=MagicMock(return_value="coro"),
+        ):
+            async_stage_on_screen_on(hass, _make_entry(), "tv1")
+        return hass.async_create_task
+
+    def _fingerprint(self):
+        from custom_components.frame_art_shuffler.config_entry import get_tagset_fingerprint
+        return get_tagset_fingerprint(_make_entry(), "tv1", tagsets=_TAGSETS)
+
+    def test_stages_when_nothing_staged(self):
+        self._call(None).assert_called_once()
+
+    def test_restages_when_fingerprint_stale(self):
+        self._call({"content_id": "MY_F1", "tagset_fingerprint": "old"}).assert_called_once()
+
+    def test_leaves_fresh_staged_image_alone(self):
+        staged = {"content_id": "MY_F1", "tagset_fingerprint": self._fingerprint()}
+        self._call(staged).assert_not_called()

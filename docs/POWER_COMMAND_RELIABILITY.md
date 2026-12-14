@@ -104,6 +104,58 @@ retry WOL (up to 3 attempts with a short delay). The motion handler
 other power-on paths (service handler, power switch) — adding that call could improve
 wake reliability if the TV needs an explicit art mode activation after WOL.
 
+## There Is No Silent Wake (2026-12-13)
+
+**One Wake-on-LAN packet lights a sleeping Frame's screen.** The old model — a first
+packet wakes the network interface with the screen dark, a second lights the screen —
+is wrong, and the silent paths that relied on it have been removed.
+
+Measured on our Kitchen Frame (QN32LS03C, 2023) from the HA log, 5–12 Dec 2026: of 9
+"single packet — network wake only, screen stays off" wakes, 6 lit the screen, 1 never
+woke, 2 left no evidence either way.
+
+- **The TV said so.** 2026-12-12 16:03:43 the packet went out; at 16:03:46.239 the TV
+  sent `art_mode_changed` / `status: on`, then `image_selected … is_shown: "Yes"`.
+- **The screen poll said so.** `binary_sensor.py` logs *screen off detected by poll*
+  only on an on→off transition. The screen was reported dark before each packet and
+  that line fired 5 m 04 s – 5 m 12 s after four of them (12 m 20 s after a fifth):
+  the screen lit, then the Frame's own no-motion timeout turned it off. That is why
+  nobody noticed.
+
+This matches upstream (`billyfw/frame-art-shuffler` 0.7.2, `docs/POWER_COMMANDS.md`),
+measured on the same model: one packet lit a sleeping TV in 1.9–10 s in 10 of 12
+wakes; no packet lights a TV that is awake in standby. Their explanation for the old
+two-packet result: the early tests ran in the minute after a screen-off, when every
+packet is ignored until the TV has really fallen asleep.
+
+### What the code does now
+
+- **Silent operations (`screen_on=False`) never send Wake-on-LAN.**
+  `set_art_on_tv_deleteothers`, `upload_to_tv_only` and `select_and_cleanup` raise
+  `FrameArtDeepSleepError` if the TV is in deep sleep. `tv_network_wake()` is gone.
+- **A silent shuffle with nothing staged is skipped** unless the screen is known to be
+  on. The Shuffle button is pressed by an automation the instant the screen turns off,
+  and the TV is in deep sleep ~20–25 s later, so a full fetch-and-upload at that
+  moment races the sleep (and, before this change, lost by waking the TV).
+  **Opt-in override:** the per-TV **Wake to Stage** switch (`wake_to_stage`, off by
+  default). With it on, that shuffle wakes the TV visibly and does the full upload
+  instead of skipping, so the right image is ready even if the TV is next turned on
+  by hand rather than by motion. The cost is a lit screen (until the Frame's own
+  ~5 min no-motion timeout) with nobody there.
+- **Staging (pre-upload) only runs while the screen is on**, and the screen-on
+  transition in the status poll stages the next image if nothing usable is staged. So
+  a screen-off shuffle is normally a fast-path select of an image staged while the TV
+  was awake.
+- **A visible wake re-checks that the file still exists.** The connectivity check can
+  stall for over a minute against a TV that is falling asleep (vendored samsungtvws
+  3.0.5 waits for `ms.channel.connect`/`ms.channel.ready` with no timeout; 4.4.0 fixes
+  this). By then the manager add-on may have given up and deleted its file; waking the
+  TV for that upload only lit the screen for nothing (2026-12-05 21:10:51).
+
+`tv_on()` still sends two packets for visible wakes. That works, since the first
+already lights the screen, but it is slower than it needs to be; see upstream 0.7.2
+(`c20e34b`) before reworking it.
+
 ## Related: Art Operations Don't Have This Issue
 
 Functions like `set_art_on_tv_deleteothers()`, `set_tv_brightness()`, and `is_tv_on()` use the art websocket directly (via `_FrameTVSession`) and don't hit the REST API during initialization, so they're not affected by this timing issue.

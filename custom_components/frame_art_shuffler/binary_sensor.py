@@ -21,6 +21,7 @@ from .config_entry import get_active_tagset_name, get_tv_config
 from .const import DOMAIN, SIGNAL_ORIENTATION
 from . import frame_tv
 from .frame_tv import get_tv_orientation
+from .shuffle import async_stage_on_screen_on
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -149,6 +150,13 @@ async def async_setup_entry(
 
             # Only notify HA if state actually changed
             new_screen_on = tv_status_cache[tv_id].get("screen_on")
+
+            # The screen just came on: the TV is awake, so this is when to stage the next
+            # image if nothing usable is staged (a silent screen-off shuffle defers its
+            # staging to here rather than racing the TV into deep sleep).
+            if new_screen_on is True and old_screen_on is not True:
+                _LOGGER.debug("Screen on detected by poll for %s", tv_name)
+                async_stage_on_screen_on(hass, entry, tv_id)
             
             if tv_id in tracked:
                 screen_entity = tracked[tv_id]

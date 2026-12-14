@@ -16,7 +16,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .config_entry import get_tv_config, update_tv_config
-from .const import DOMAIN, CONF_ENABLE_AUTO_SHUFFLE, CONF_LIGHT_SENSOR
+from .const import DOMAIN, CONF_ENABLE_AUTO_SHUFFLE, CONF_LIGHT_SENSOR, CONF_WAKE_TO_STAGE
 from .frame_tv import tv_on, tv_off, set_art_mode, is_screen_on, FrameArtError
 from .activity import log_activity
 
@@ -48,6 +48,7 @@ async def async_setup_entry(
         entities.extend([
             FrameArtPowerSwitch(hass, entry, tv_id),
             FrameArtAutoShuffleSwitch(hass, entry, tv_id),
+            FrameArtWakeToStageSwitch(hass, entry, tv_id),
         ])
 
         # Auto-brightness switches (only if light sensor configured)
@@ -615,3 +616,69 @@ class FrameArtVerboseMotionLoggingSwitch(SwitchEntity):
             "Verbose motion logging disabled",
         )
         self.async_write_ha_state()
+
+
+class FrameArtWakeToStageSwitch(SwitchEntity):
+    """Switch entity: let a silent shuffle wake the TV when nothing is staged.
+
+    Off (default): a silent shuffle with the screen off and no pre-uploaded image
+    is skipped; the next image is staged when the screen comes on.  On: the TV is
+    woken (which lights the screen; there is no silent wake) and the image is
+    uploaded and selected, so it is ready however the TV is next turned on.
+    """
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:alarm"
+    _attr_name = "Wake to Stage"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        tv_id: str,
+    ) -> None:
+        """Initialize the switch entity."""
+        self._hass = hass
+        self._tv_id = tv_id
+        self._entry = entry
+
+        tv_config = get_tv_config(entry, tv_id)
+        tv_name = tv_config.get("name", tv_id) if tv_config else tv_id
+
+        self._attr_unique_id = f"{tv_id}_wake_to_stage"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, tv_id)},
+            name=tv_name,
+            manufacturer="Samsung",
+            model="Frame TV",
+        )
+
+    @property
+    def is_on(self) -> bool:
+        """Return true if silent shuffles may wake the TV."""
+        tv_config = get_tv_config(self._entry, self._tv_id)
+        if not tv_config:
+            return False
+        return tv_config.get(CONF_WAKE_TO_STAGE, False)
+
+    async def _async_set(self, enabled: bool) -> None:
+        update_tv_config(self.hass, self._entry, self._tv_id, {CONF_WAKE_TO_STAGE: enabled})
+        tv_config = get_tv_config(self._entry, self._tv_id)
+        tv_name = tv_config.get("name", self._tv_id) if tv_config else self._tv_id
+        state = "enabled" if enabled else "disabled"
+        _LOGGER.info("Wake to Stage %s for %s", state, tv_name)
+        log_activity(
+            self.hass, self._entry.entry_id, self._tv_id,
+            f"wake_to_stage_{state}",
+            f"Wake to Stage {state}",
+        )
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Allow silent shuffles to wake the TV."""
+        await self._async_set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Skip silent shuffles that would need to wake the TV."""
+        await self._async_set(False)

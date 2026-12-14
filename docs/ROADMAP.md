@@ -12,7 +12,7 @@ be verified without a mount to test against.
 
 **Observed (2026-03-16)**: The TV's REST API (`https://<ip>:8002/api/v2/`) responded correctly to `curl -sk` from the HA box but `_rest_device_info()` (Python aiohttp) returned None for ~20 minutes, logging "Screen status check failed (no REST response)" every 10 seconds. The failure resolved spontaneously when the TV transitioned state.
 
-**Impact**: With REST returning None, `_check_rest_state` previously returned `(False, False)`, causing `select_and_cleanup` to conclude the network was down and send a WoL packet. Since the network was actually up, the WoL acted as a second packet and woke the TV screen unexpectedly during a "silent" shuffle.
+**Impact**: With REST returning None, `_check_rest_state` previously returned `(False, False)`, causing `select_and_cleanup` to conclude the network was down and send a WoL packet. Since the network was actually up, the WoL acted as a second packet and woke the TV screen unexpectedly during a "silent" shuffle. *(2026-12-13: the second-packet explanation was wrong — any single packet lights a sleeping Frame, and silent operations no longer send WoL at all. See "There Is No Silent Wake" in `POWER_COMMAND_RELIABILITY.md`.)*
 
 **Mitigations already in place**:
 - TCP fallback in `_check_rest_state`: if REST fails but a raw TCP connect to port 8002 succeeds, returns `(True, False)` (network-awake, screen-unknown) → WoL skipped

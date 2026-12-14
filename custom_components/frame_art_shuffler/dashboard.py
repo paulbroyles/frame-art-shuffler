@@ -422,6 +422,7 @@ def _get_tv_entities(
         "motion_control": f"{tv_id}_motion_control",
         "verbose_motion_logging": f"{tv_id}_verbose_motion_logging",
         "auto_shuffle_switch": f"{tv_id}_auto_shuffle",
+        "wake_to_stage": f"{tv_id}_wake_to_stage",
         # Buttons
         "art_mode_button": f"{tv_id}_art_mode",
         "shuffle": f"{tv_id}_shuffle",
@@ -462,7 +463,7 @@ def _get_platform_for_key(key: str) -> str:
         "shuffle_frequency", "brightness", "min_lux", "max_lux",
         "min_brightness", "max_brightness", "motion_off_delay",
     }
-    switches = {"power", "dynamic_brightness", "motion_control", "verbose_motion_logging", "auto_shuffle_switch"}
+    switches = {"power", "dynamic_brightness", "motion_control", "verbose_motion_logging", "auto_shuffle_switch", "wake_to_stage"}
     buttons = {
         "tv_on", "tv_off", "art_mode_button", "shuffle",
         "clear_token", "calibrate_dark", "calibrate_bright",
@@ -615,6 +616,12 @@ _No image_
         control_entities.append({
             "entity": entities["shuffle"],
             "name": "Shuffle Image",
+        })
+
+    if "wake_to_stage" in entities:
+        control_entities.append({
+            "entity": entities["wake_to_stage"],
+            "name": "Wake to Stage",
         })
 
     if "shuffle_frequency" in entities:
