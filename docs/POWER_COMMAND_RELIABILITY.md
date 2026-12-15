@@ -160,3 +160,26 @@ already lights the screen, but it is slower than it needs to be; see upstream 0.
 ## Related: Art Operations Don't Have This Issue
 
 Functions like `set_art_on_tv_deleteothers()`, `set_tv_brightness()`, and `is_tv_on()` use the art websocket directly (via `_FrameTVSession`) and don't hit the REST API during initialization, so they're not affected by this timing issue.
+
+## Returning to Art Mode After an Apple TV (CEC) Power-Off
+
+When the Apple TV turns off, CEC turns this model fully off instead of putting it in
+art mode, as its own remote would. `set_artmode` is ignored in that state, and waking
+the TV can make the Apple TV turn on again and take over the screen.
+
+`wake_into_art_mode()` handles it: `KEY_POWER` wakes the TV, the art channel reports
+which mode it woke in, and if that is TV mode a second `KEY_POWER` during the startup
+spinner sends it to art mode. The second press has about 2-3 s before the Apple TV
+reacts, so:
+
+- Both presses share one remote connection, opened before the first. Opening one takes
+  about 1.5 s, and the library normally sleeps 1 s after each key.
+- A silent shuffle that starts at the same screen-off waits until the Art Mode button
+  finishes (`async_wait_for_art_mode_return`). The new picture therefore appears a moment
+  after art mode does.
+- Log lines give the time since the first press. If the Apple TV still wins, compare the
+  `click 2 sent (+N s)` line. The `art mode in standby` value is logged to find out whether
+  it predicts the mode the TV wakes in; if it does, the second press could be sent sooner.
+
+What triggers it lives in Home Assistant, not here: an automation that presses the Art
+Mode button when the screen goes off soon after the Apple TV goes idle.

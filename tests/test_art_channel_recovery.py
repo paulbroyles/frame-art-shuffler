@@ -390,111 +390,171 @@ class TestArtChannelWatchdog:
 class TestWakeIntoArtMode:
     """wake_into_art_mode: shared function for CEC-aware wake sequence."""
 
-    def _make_client(self, artmode_responses):
-        """Return a mock TVConnectionManager that yields artmode responses in order."""
-        client = MagicMock()
-        responses = list(artmode_responses)
+    MOD = "custom_components.frame_art_shuffler.frame_tv"
 
-        async def _ensure_connected(timeout=None):
-            pass
+    def _wake(self, modes, *, click_errors=(), open_error=None):
+        """Run the sequence on a fake clock.
+
+        modes: get_artmode results in order, the first being the read in standby.
+        Returns (result, [(time, event), ...]).
+        """
+        from custom_components.frame_art_shuffler import frame_tv
+
+        clock = [0.0]
+        events = []
+        modes = list(modes)
+        errors = list(click_errors)
+
+        class _Session:
+            def __init__(self, ip):
+                pass
+
+            async def open(self):
+                if open_error:
+                    raise open_error
+                events.append((clock[0], "open"))
+
+            async def click(self, key):
+                err = errors.pop(0) if errors else None
+                if err:
+                    raise err
+                events.append((clock[0], key))
+
+            async def close(self):
+                events.append((clock[0], "close"))
+
+        async def _sleep(secs):
+            clock[0] += secs
 
         async def _get_artmode():
-            if responses:
-                val = responses.pop(0)
-                if isinstance(val, Exception):
-                    raise val
-                return val
-            return "on"
+            val = modes.pop(0) if modes else "on"
+            if isinstance(val, Exception):
+                raise val
+            return val
 
-        client.ensure_connected = _ensure_connected
-        client.art = MagicMock()
+        client = MagicMock()
+        client.ensure_connected = AsyncMock()
         client.art.get_artmode = _get_artmode
-        return client
+        loop = MagicMock()
+        loop.time = lambda: clock[0]
 
-    def test_clean_wake_returns_true(self):
-        """TV woke directly into art mode — single click, returns True."""
         async def _run():
-            from custom_components.frame_art_shuffler.frame_tv import wake_into_art_mode
+            with patch(f"{self.MOD}._RemoteSession", _Session), \
+                 patch(f"{self.MOD}.asyncio.sleep", new=_sleep), \
+                 patch(f"{self.MOD}.asyncio.get_event_loop", return_value=loop):
+                return await frame_tv.wake_into_art_mode("192.168.1.50", client)
 
-            client = self._make_client(["on"])
-            with patch("custom_components.frame_art_shuffler.frame_tv._remote_click", new=AsyncMock()):
-                result = await wake_into_art_mode("192.168.1.50", client)
-            assert result is True
+        return asyncio.run(_run()), events
 
-        asyncio.run(_run())
+    def test_clean_wake_single_click(self):
+        result, events = self._wake(["on", "on"])
+        assert result is True
+        assert [e for _, e in events] == ["open", "KEY_POWER", "close"]
 
-    def test_cec_defeat_second_click(self):
-        """TV woke in TV mode; second click confirms art mode — returns True."""
-        async def _run():
-            from custom_components.frame_art_shuffler.frame_tv import wake_into_art_mode
+    def test_standby_mode_does_not_decide_the_outcome(self):
+        """The read in standby is only logged: the TV can still wake in TV mode."""
+        result, events = self._wake(["on", "off", "on"])
+        assert result is True
+        assert [e for _, e in events].count("KEY_POWER") == 2
 
-            # First get_artmode returns "off" (TV mode), second returns "on" (art mode after click 2)
-            client = self._make_client(["off", "on"])
-            with patch("custom_components.frame_art_shuffler.frame_tv._remote_click", new=AsyncMock()):
-                with patch("asyncio.sleep", new=AsyncMock()):
-                    result = await wake_into_art_mode("192.168.1.50", client)
-            assert result is True
-
-        asyncio.run(_run())
+    def test_second_click_reuses_the_connection_and_beats_cec(self):
+        result, events = self._wake(["off", "off", "on"])
+        assert result is True
+        assert [e for _, e in events] == ["open", "KEY_POWER", "KEY_POWER", "close"]
+        clicks = [t for t, e in events if e == "KEY_POWER"]
+        assert clicks[1] - clicks[0] < 2.0
 
     def test_second_click_fails_returns_false(self):
-        """TV woke in TV mode; second click raises — returns False."""
-        async def _run():
-            from custom_components.frame_art_shuffler.frame_tv import wake_into_art_mode
-
-            client = self._make_client(["off"])
-            click_calls = []
-
-            async def _click(ip, key):
-                click_calls.append(key)
-                if len(click_calls) >= 2:
-                    raise OSError("connection refused")
-
-            with patch("custom_components.frame_art_shuffler.frame_tv._remote_click", side_effect=_click):
-                with patch("asyncio.sleep", new=AsyncMock()):
-                    result = await wake_into_art_mode("192.168.1.50", client)
-            assert result is False
-
-        asyncio.run(_run())
+        result, events = self._wake(["off", "off"], click_errors=[None, OSError("refused")])
+        assert result is False
+        assert events[-1][1] == "close"
 
     def test_art_channel_unreachable_returns_false(self):
-        """Art channel never responds during phase 1 — returns False."""
+        result, events = self._wake([Exception("timeout")] * 40)
+        assert result is False
+        # Never click again without knowing the mode: it could toggle art mode off.
+        assert [e for _, e in events].count("KEY_POWER") == 1
+
+    def test_unreadable_standby_mode_does_not_stop_the_wake(self):
+        result, _ = self._wake([Exception("stale"), "on"])
+        assert result is True
+
+    def test_remote_connection_fails_returns_false(self):
+        result, events = self._wake(["off"], open_error=OSError("refused"))
+        assert result is False
+        assert "KEY_POWER" not in [e for _, e in events]
+
+    def test_session_click_skips_the_library_key_delay(self):
+        from custom_components.frame_art_shuffler.frame_tv import _RemoteSession
+
+        remote = MagicMock()
+        remote.open = AsyncMock(return_value="conn")
+        remote.send_commands = AsyncMock()
+
         async def _run():
-            from custom_components.frame_art_shuffler.frame_tv import wake_into_art_mode
-
-            client = self._make_client([Exception("timeout")] * 20)
-
-            # Advance fake time by 2s per call so the 5s deadline expires quickly.
-            fake_t = [0.0]
-            def _fake_time():
-                fake_t[0] += 2.0
-                return fake_t[0]
-
-            mock_loop = MagicMock()
-            mock_loop.time = _fake_time
-
-            with patch("custom_components.frame_art_shuffler.frame_tv._remote_click", new=AsyncMock()):
-                with patch("asyncio.sleep", new=AsyncMock()):
-                    with patch("asyncio.get_event_loop", return_value=mock_loop):
-                        result = await wake_into_art_mode("192.168.1.50", client)
-            assert result is False
+            with patch(f"{self.MOD}._make_remote", return_value=remote):
+                session = _RemoteSession("192.168.1.50")
+                await session.open()
+                await session.click("KEY_POWER")
 
         asyncio.run(_run())
+        assert remote.connection == "conn"
+        assert remote.send_commands.await_args.kwargs == {"key_press_delay": 0}
 
-    def test_first_click_fails_returns_false(self):
-        """_remote_click raises on click 1 — returns False immediately."""
+
+class TestShuffleHeldDuringArtModeReturn:
+    """A silent shuffle at screen-off waits for the Art Mode button to finish."""
+
+    def _shuffle(self, *, screen_state=False, screen_on=False, press_after=None):
+        from custom_components.frame_art_shuffler import shuffle
+        from custom_components.frame_art_shuffler.button import FrameArtArtModeButton
+
+        entry = _make_entry()
+        hass = _make_hass(entry)
+        data = hass.data["frame_art_shuffler"][entry.entry_id]
+        data["tv_status_cache"] = {"tv1": {"screen_on": screen_state}}
+        order = []
+
+        async def _switch(_self):
+            order.append("art mode start")
+            await asyncio.sleep(0.1)
+            order.append("art mode done")
+
+        async def _inner(*args, **kwargs):
+            order.append("shuffle")
+            return True
+
         async def _run():
-            from custom_components.frame_art_shuffler.frame_tv import wake_into_art_mode
+            button = FrameArtArtModeButton(hass, entry, "tv1")
+            button.hass = hass
 
-            client = self._make_client([])
-            with patch(
-                "custom_components.frame_art_shuffler.frame_tv._remote_click",
-                side_effect=OSError("refused"),
-            ):
-                result = await wake_into_art_mode("192.168.1.50", client)
-            assert result is False
+            async def _press():
+                await asyncio.sleep(press_after)
+                await button.async_press()
 
-        asyncio.run(_run())
+            jobs = [shuffle.async_shuffle_tv(hass, entry, "tv1", screen_on=screen_on)]
+            if press_after is not None:
+                jobs.append(_press())
+            await asyncio.gather(*jobs)
+
+        with patch.object(FrameArtArtModeButton, "_async_switch_to_art_mode", _switch), \
+             patch.object(shuffle, "_async_shuffle_tv_inner", _inner), \
+             patch.object(shuffle, "_ART_MODE_RETURN_GRACE", 0.05):
+            asyncio.run(_run())
+        assert data.get("art_mode_return", {}) == {}
+        return order
+
+    def test_waits_even_when_shuffle_is_pressed_first(self):
+        assert self._shuffle(press_after=0.01) == ["art mode start", "art mode done", "shuffle"]
+
+    def test_runs_when_art_mode_was_not_pressed(self):
+        assert self._shuffle() == ["shuffle"]
+
+    def test_not_held_while_the_screen_is_on(self):
+        assert self._shuffle(screen_state=True, press_after=0.01)[0] == "shuffle"
+
+    def test_not_held_for_a_visible_shuffle(self):
+        assert self._shuffle(screen_on=True, press_after=0.01)[0] == "shuffle"
 
 
 # ---------------------------------------------------------------------------

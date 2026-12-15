@@ -166,6 +166,19 @@ class FrameArtArtModeButton(ButtonEntity):
 
     async def async_press(self) -> None:
         """Handle the button press - switch TV to art mode, waking if needed."""
+        # Silent shuffles wait for this (see async_wait_for_art_mode_return): they use
+        # the same connection, and the wake sequence is a race against CEC.
+        data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+        returning = data.setdefault("art_mode_return", {})
+        done = returning[self._tv_id] = asyncio.Event()
+        try:
+            await self._async_switch_to_art_mode()
+        finally:
+            done.set()
+            if returning.get(self._tv_id) is done:
+                returning.pop(self._tv_id)
+
+    async def _async_switch_to_art_mode(self) -> None:
         if not self._tv_ip:
             _LOGGER.error(f"Cannot switch {self._tv_name} to art mode: missing IP address in config")
             return

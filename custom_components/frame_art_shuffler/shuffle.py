@@ -910,6 +910,33 @@ async def _async_pre_upload_next_inner(
         # Non-fatal — next shuffle will use full path
 
 
+# When the screen turns off, HA may press Shuffle and Art Mode in the same instant,
+# in either order.  Give Art Mode this long to start before looking for it.
+_ART_MODE_RETURN_GRACE = 0.5   # seconds
+_ART_MODE_RETURN_MAX_WAIT = 25  # seconds; longer than the whole wake sequence
+
+
+async def async_wait_for_art_mode_return(
+    entry_data: dict[str, Any], tv_id: str, tv_name: str
+) -> None:
+    """Hold a silent shuffle while the Art Mode button is bringing the TV back.
+
+    The wake sequence has to beat the Apple TV (CEC) by a second or so, and a shuffle
+    running on the same art connection slows its mode checks down.
+    """
+    if entry_data.get("tv_status_cache", {}).get(tv_id, {}).get("screen_on") is not False:
+        return
+    await asyncio.sleep(_ART_MODE_RETURN_GRACE)
+    done = entry_data.get("art_mode_return", {}).get(tv_id)
+    if done is None:
+        return
+    _LOGGER.info("Holding shuffle for %s until it is back in art mode", tv_name)
+    try:
+        await asyncio.wait_for(done.wait(), _ART_MODE_RETURN_MAX_WAIT)
+    except TimeoutError:
+        _LOGGER.warning("%s is still not back in art mode; shuffling anyway", tv_name)
+
+
 async def async_shuffle_tv(
     hass: HomeAssistant,
     entry: Any,
@@ -931,6 +958,10 @@ async def async_shuffle_tv(
     tv_name = tv_config.get("name", tv_id) if tv_config else tv_id
 
     try:
+        if not screen_on:
+            await async_wait_for_art_mode_return(
+                hass.data.get(DOMAIN, {}).get(entry.entry_id, {}), tv_id, tv_name
+            )
         return await _async_shuffle_tv_inner(
             hass, entry, tv_id, tv_config, tv_name, reason, skip_if_screen_off, _notify,
             recent_images, screen_on=screen_on,
