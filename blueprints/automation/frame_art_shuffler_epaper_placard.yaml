@@ -8,6 +8,10 @@ blueprint:
 
     Tuned for a 4.2" 400×300 three-color (black/white/red) display.
 
+    Requires the Epaper Scribe integration (2.5.0 or later). Its
+    epaper_scribe.deliver service pushes the placard, checks that the display
+    actually redrew, and retries if it did not.
+
     Server-side layout (recommended): Set the Frame Art Manager URL to enable
     pixel-accurate text measurement using real font metrics (Playfair Display,
     Roboto). Fonts are automatically installed to /config/www/fonts/ on first
@@ -162,13 +166,14 @@ action:
           - condition: template
             value_template: "{{ oel_response is defined and oel_response.payload is defined }}"
         then:
-          - action: open_epaper_link.drawcustom
-            target:
-              device_id: !input oel_device
+          - action: epaper_scribe.deliver
             data:
-              background: white
-              rotate: 0
-              refresh_type: "{{ {'Full': 0, 'Fast': 1, 'Partial': 2, 'Partial2': 3}[refresh_type] | default(0) }}"
+              device_id: !input oel_device
+              source: frame_art_shuffler
+              options:
+                background: white
+                rotate: 0
+                refresh_type: "{{ {'Full': 0, 'Fast': 1, 'Partial': 2, 'Partial2': 3}[refresh_type] | default(0) }}"
               payload: "{{ oel_response.payload }}"
           - stop: "Server-side layout rendered successfully"
 
@@ -176,13 +181,14 @@ action:
   # Used when manager_url is empty or the server-side call failed.
   # Uses a char-count heuristic for text wrapping (approximate).
 
-  - action: open_epaper_link.drawcustom
-    target:
-      device_id: !input oel_device
+  - action: epaper_scribe.deliver
     data:
-      background: white
-      rotate: 0
-      refresh_type: "{{ {'Full': 0, 'Fast': 1, 'Partial': 2, 'Partial2': 3}[refresh_type] | default(0) }}"
+      device_id: !input oel_device
+      source: frame_art_shuffler
+      options:
+        background: white
+        rotate: 0
+        refresh_type: "{{ {'Full': 0, 'Fast': 1, 'Partial': 2, 'Partial2': 3}[refresh_type] | default(0) }}"
       payload: >
         {% set ns = namespace(items=[], t_lines=1) %}
         {% set margin = 10 %}
