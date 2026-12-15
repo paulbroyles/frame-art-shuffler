@@ -113,6 +113,7 @@ if _HA_AVAILABLE:
     from .mood_cache import MoodCache
     from .dashboard import async_generate_dashboard
     from .activity import log_activity
+    from .screen_off_log import ScreenOffRecorder
     from .shuffle import async_guarded_upload, async_shuffle_tv
 
     PLATFORMS = [Platform.NUMBER, Platform.BUTTON, Platform.SENSOR, Platform.SWITCH, Platform.BINARY_SENSOR]
@@ -951,6 +952,10 @@ if _HA_AVAILABLE:
 
         hass.async_create_task(_fetch_model_years())
 
+        # Before the platforms: the screen poll in binary_sensor uses it.
+        screen_off_recorder = ScreenOffRecorder(hass)
+        hass.data[DOMAIN][entry.entry_id]["screen_off_recorder"] = screen_off_recorder
+
         display_log = DisplayLogManager(hass, entry)
         await display_log.async_setup()
         hass.data[DOMAIN][entry.entry_id]["display_log"] = display_log
@@ -1018,9 +1023,17 @@ if _HA_AVAILABLE:
         for tv_id, client in art_clients.items():
             def _make_callback(tid: str, c) -> Any:
                 async def _on_art_event(event: Any, response: Any) -> None:
+                    screen_off_recorder.note_event(tid, response)
                     await _check_external_artwork_change(tid, c)
                 return _on_art_event
             client.set_artwork_change_callback(_make_callback(tv_id, client))
+
+            def _make_standby_callback(tid: str, c) -> Any:
+                async def _on_standby(event: Any, response: Any) -> None:
+                    name = (get_tv_config(entry, tid) or {}).get("name", tid)
+                    await screen_off_recorder.async_standby_event(tid, name, c)
+                return _on_standby
+            client.set_standby_callback(_make_standby_callback(tv_id, client))
 
         # Periodic poll: catch mid-session changes (e.g. user browses gallery on TV).
         _ARTWORK_POLL_INTERVAL = timedelta(minutes=2)

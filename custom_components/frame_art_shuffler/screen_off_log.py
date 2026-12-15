@@ -1,0 +1,122 @@
+"""Record what the TV was showing each time its screen goes off.  Observes only.
+
+The Frame turns its own screen off when the room is empty, and the Apple TV turns it
+off over CEC.  Only the second should be followed by a return to art mode.  The
+proposed rule is "the screen went off while the TV was showing something other than
+art, and we did not turn it off".  This log is for checking that rule against real
+use before anything acts on it.  Nothing here sends the TV a command.
+
+Each line of /config/frame_art/logs/screen_off.log is one JSON object:
+
+- signal: "standby_event" (the TV announced it) or "poll" (the 10 s screen check saw it);
+  one screen-off normally produces both
+- showing: "art", "tv" or null, as last known before the screen went off
+- showing_age: seconds since that was last confirmed
+- mode_after: art mode status right after the announcement (standby_event only)
+- by_us: we sent a power command just before
+- would_return: what the proposed rule would have done
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import frame_tv
+
+_LOGGER = logging.getLogger(__name__)
+
+_BY_US_WINDOW = 30        # seconds
+_MODE_AFTER_TIMEOUT = 2.0  # seconds
+# The screen check can still say "on" for a while after the TV announces standby.
+_STANDBY_SETTLE = 20       # seconds
+
+
+def _append(path: Path, line: str) -> None:
+    """Blocking; run in an executor."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+class ScreenOffRecorder:
+    """Tracks what each TV is showing and logs it when the screen goes off."""
+
+    def __init__(self, hass: Any) -> None:
+        self._hass = hass
+        self._path = Path(hass.config.path("frame_art/logs/screen_off.log"))
+        self._showing: dict[str, tuple[str, float]] = {}
+        self._in_standby: dict[str, float] = {}  # tv_id -> when it went
+
+    def note_mode(self, tv_id: str, art_mode: bool | None) -> None:
+        """Remember the mode.  Ignored in standby, where the TV's answer differs."""
+        if art_mode is None or tv_id in self._in_standby:
+            return
+        self._showing[tv_id] = ("art" if art_mode else "tv", time.monotonic())
+
+    def note_event(self, tv_id: str, response: Any) -> None:
+        """Take the mode from an art_mode_changed event, or leave standby on wakeup."""
+        try:
+            data = json.loads(response["data"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if data.get("event") == "wakeup":
+            self._in_standby.pop(tv_id, None)
+        elif data.get("event") == "art_mode_changed":
+            status = data.get("status", data.get("value"))
+            if status in ("on", "off"):
+                self.note_mode(tv_id, status == "on")
+
+    async def async_poll_mode(self, tv_id: str, client: Any) -> None:
+        """Refresh the mode.  Call only when the screen has just been seen on."""
+        went = self._in_standby.get(tv_id)
+        if went is not None:
+            if time.monotonic() - went < _STANDBY_SETTLE:
+                return
+            del self._in_standby[tv_id]
+        self.note_mode(tv_id, await frame_tv.is_art_mode_enabled(client))
+
+    async def async_standby_event(self, tv_id: str, tv_name: str, client: Any) -> None:
+        """The TV announced that it is going to standby."""
+        entry = self._entry(tv_id, tv_name, client.ip, "standby_event")
+        self._in_standby[tv_id] = time.monotonic()
+        try:
+            entry["mode_after"] = await asyncio.wait_for(
+                client.art.get_artmode(), _MODE_AFTER_TIMEOUT
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            entry["mode_after"] = f"unknown ({type(err).__name__})"
+        await self._async_write(entry)
+
+    async def async_screen_off_polled(self, tv_id: str, tv_name: str, ip: str) -> None:
+        """The screen check found the screen off."""
+        entry = self._entry(tv_id, tv_name, ip, "poll")
+        self._in_standby[tv_id] = time.monotonic()
+        await self._async_write(entry)
+
+    def _entry(self, tv_id: str, tv_name: str, ip: str, signal: str) -> dict[str, Any]:
+        showing, seen = self._showing.get(tv_id, (None, None))
+        since_power = frame_tv.seconds_since_power_command(ip)
+        by_us = since_power is not None and since_power < _BY_US_WINDOW
+        return {
+            "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "tv": tv_name,
+            "signal": signal,
+            "showing": showing,
+            "showing_age": None if seen is None else round(time.monotonic() - seen, 1),
+            "by_us": by_us,
+            "would_return": showing == "tv" and not by_us,
+        }
+
+    async def _async_write(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, ensure_ascii=False)
+        _LOGGER.debug("Screen off: %s", line)
+        try:
+            await self._hass.async_add_executor_job(_append, self._path, line)
+        except OSError as err:
+            _LOGGER.warning("Could not write the screen-off log: %s", err)

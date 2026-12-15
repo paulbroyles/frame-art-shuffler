@@ -21,6 +21,7 @@ import asyncio
 import logging
 import re
 import socket
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
@@ -401,6 +402,13 @@ class TVConnectionManager:
         """
         self._art.set_callback("art_mode_changed", callback)
         self._art.set_callback("wakeup", callback)
+
+    def set_standby_callback(self, callback) -> None:
+        """Register an async callback for the TV announcing that it is going to standby.
+
+        Arrives several seconds before the screen poll notices.  Pass None to unregister.
+        """
+        self._art.set_callback("go_to_standby", callback)
 
     def set_wakeup_callback(self, callback) -> None:
         """Register an async callback for the wakeup event only.
@@ -1464,6 +1472,21 @@ async def set_art_mode(client: TVConnectionManager) -> None:
         raise FrameArtUploadError(f"Failed to switch {client} to art mode: {err}") from err
 
 
+# When we last sent each TV a power key, so a screen-off can be told apart from one the
+# TV or the Apple TV caused.
+_last_power_command: dict[str, float] = {}
+
+
+def _note_power_command(ip: str) -> None:
+    _last_power_command[ip] = time.monotonic()
+
+
+def seconds_since_power_command(ip: str) -> Optional[float]:
+    """Seconds since we last sent this TV a power key, or None if we never have."""
+    sent = _last_power_command.get(ip)
+    return None if sent is None else time.monotonic() - sent
+
+
 def _make_remote(ip: str) -> SamsungTVWSAsyncRemote:
     return SamsungTVWSAsyncRemote(
         host=ip,
@@ -1482,6 +1505,8 @@ async def _remote_click(ip: str, key: str) -> None:
     """
     remote = _make_remote(ip)
     try:
+        if key == "KEY_POWER":
+            _note_power_command(ip)
         await remote.send_commands([SendRemoteKey.click(key)])
     finally:
         await remote.close()
@@ -1497,12 +1522,15 @@ class _RemoteSession:
     """
 
     def __init__(self, ip: str) -> None:
+        self._ip = ip
         self._remote = _make_remote(ip)
 
     async def open(self) -> None:
         self._remote.connection = await self._remote.open()
 
     async def click(self, key: str) -> None:
+        if key == "KEY_POWER":
+            _note_power_command(self._ip)
         # Reconnects by itself if the TV dropped the connection while waking.
         await self._remote.send_commands([SendRemoteKey.click(key)], key_press_delay=0)
 
@@ -1694,6 +1722,7 @@ async def tv_off(ip: str) -> None:
             )
             # For Frame TVs, hold KEY_POWER for 3 seconds to turn screen off while staying in art mode
             # This mimics the Samsung Smart TV integration's Frame-specific behavior
+            _note_power_command(ip)
             await remote.send_commands(SendRemoteKey.hold("KEY_POWER", 3))
             await remote.close()
             return

@@ -115,6 +115,17 @@ async def async_setup_entry(
             except Exception as err:
                 _LOGGER.debug(f"Failed to check screen status for {tv_name}: {err}")
 
+            # Record what the TV was showing when the screen went off (observes only).
+            # Skipped while the Art Mode button works: it needs the connection to itself.
+            recorder = data.get("screen_off_recorder")
+            if recorder and tv_id not in data.get("art_mode_return", {}):
+                now_on = tv_status_cache[tv_id].get("screen_on")
+                mode_client = data.get("art_clients", {}).get(tv_id)
+                if now_on and mode_client:
+                    await recorder.async_poll_mode(tv_id, mode_client)
+                elif old_screen_on and now_on is False:
+                    await recorder.async_screen_off_polled(tv_id, tv_name, ip)
+
             # Check orientation via art WebSocket (retain last known value on failure)
             client = data.get("art_clients", {}).get(tv_id)
             if client:
