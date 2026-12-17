@@ -80,6 +80,15 @@ def test_turned_off_by_us_would_not_return(tmp_path):
     assert line["by_us"] is True and line["would_return"] is False
 
 
+def test_waking_the_tv_does_not_count_as_turning_it_off(tmp_path):
+    """The Apple TV can be turned off again seconds after we brought art back."""
+    recorder, client = _setup(tmp_path)
+    recorder.note_mode("tv1", False)
+    with patch.object(frame_tv, "_make_remote", return_value=MagicMock(send_commands=AsyncMock())):
+        asyncio.run(frame_tv._RemoteSession(IP).click("KEY_POWER"))
+    assert _standby(recorder, client) is True
+
+
 def test_mode_reported_in_standby_does_not_replace_what_was_showing(tmp_path):
     recorder, client = _setup(tmp_path)
     recorder.note_mode("tv1", False)

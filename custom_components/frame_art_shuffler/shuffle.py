@@ -915,7 +915,7 @@ async def _async_pre_upload_next_inner(
 # When the screen turns off, HA may press Shuffle and Art Mode in the same instant,
 # in either order.  Give Art Mode this long to start before looking for it.
 _ART_MODE_RETURN_GRACE = 0.5   # seconds
-_ART_MODE_RETURN_MAX_WAIT = 25  # seconds; longer than the whole wake sequence
+_ART_MODE_RETURN_MAX_WAIT = 55  # seconds; longer than the whole wake sequence
 
 
 async def async_wait_for_art_mode_return(

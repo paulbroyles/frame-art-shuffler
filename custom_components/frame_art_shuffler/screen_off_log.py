@@ -35,6 +35,7 @@ _BY_US_WINDOW = 30        # seconds
 _MODE_AFTER_TIMEOUT = 2.0  # seconds
 # The screen check can still say "on" for a while after the TV announces standby.
 _STANDBY_SETTLE = 20       # seconds
+_ART_SEEN_AFTER = 60       # seconds on screen before a picture counts as seen
 
 
 def _append(path: Path, line: str) -> None:
@@ -52,7 +53,8 @@ class ScreenOffRecorder:
         self._path = Path(hass.config.path("frame_art/logs/screen_off.log"))
         self._showing: dict[str, tuple[str, float]] = {}
         self._tv_since: dict[str, float] = {}    # tv_id -> start of the current viewing
-        self._art_seen: dict[str, float] = {}    # tv_id -> when art was last on screen
+        self._art_since: dict[str, float] = {}   # tv_id -> start of the current art display
+        self._art_seen: dict[str, float] = {}    # tv_id -> when art last counted as seen
         self._in_standby: dict[str, float] = {}  # tv_id -> when it went
 
     def note_mode(self, tv_id: str, art_mode: bool | None) -> None:
@@ -62,10 +64,12 @@ class ScreenOffRecorder:
         now = time.monotonic()
         self._showing[tv_id] = ("art" if art_mode else "tv", now)
         if art_mode:
-            self._art_seen[tv_id] = now
+            if now - self._art_since.setdefault(tv_id, now) >= _ART_SEEN_AFTER:
+                self._art_seen[tv_id] = now
             self._tv_since.pop(tv_id, None)
         else:
             self._tv_since.setdefault(tv_id, now)
+            self._art_since.pop(tv_id, None)
 
     def showing_tv_since(self, tv_id: str, max_age: float) -> float | None:
         """When the current viewing began, or None if not (or not recently) seen in TV mode."""
@@ -75,12 +79,13 @@ class ScreenOffRecorder:
         return self._tv_since.get(tv_id)
 
     def art_seen_at(self, tv_id: str) -> float | None:
-        """When art was last known to be on the screen."""
+        """When art was last on the screen, not counting displays under a minute."""
         return self._art_seen.get(tv_id)
 
     def _enter_standby(self, tv_id: str) -> None:
         self._in_standby[tv_id] = time.monotonic()
         self._tv_since.pop(tv_id, None)
+        self._art_since.pop(tv_id, None)
 
     def note_event(self, tv_id: str, response: Any) -> None:
         """Take the mode from an art_mode_changed event, or leave standby on wakeup."""

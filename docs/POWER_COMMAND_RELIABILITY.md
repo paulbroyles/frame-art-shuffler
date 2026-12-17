@@ -177,8 +177,12 @@ presses the Art Mode button is a useful backup. Only one attempt per TV runs at 
 (`art_mode_return.py`).
 
 **Getting back.** `wake_into_art_mode()` sends one `KEY_POWER`, then
-`set_artmode` about every half second until the TV takes it and art mode holds with
-the screen on. The TV ignores the request in standby and while it starts.
+`set_artmode` about five times a second until the TV takes it. The TV ignores the request in
+standby and while it starts. Waking the TV also wakes the Apple TV, which sometimes takes
+the screen back, up to 17 s after the key press and more than once. So it keeps watching,
+and asks again at once, until art mode has lasted 7 s (the longest it lasted before a takeover was 5.4 s). If the TV is turned off again in
+the meantime it is woken once more. Switching to the Apple TV on purpose within those 7 s
+is therefore undone.
 
 **What did not work: a second `KEY_POWER`.** By hand, pressing power again the instant the
 startup animation appears sends the TV to art mode before it wakes the Apple TV. Sent from

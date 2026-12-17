@@ -392,7 +392,7 @@ class TestWakeIntoArtMode:
 
     MOD = "custom_components.frame_art_shuffler.frame_tv"
 
-    def _wake(self, tv, *, open_error=None, screen=lambda t: True):
+    def _wake(self, tv, *, open_error=None, screen=lambda t: True, presses=1):
         """Run the sequence on a fake clock.
 
         tv(t, asked) gives the mode t seconds after the key ("on"/"off"), or raises.
@@ -429,8 +429,8 @@ class TestWakeIntoArtMode:
             clock[0] += 0.1
             return tv(clock[0], True) == "on"
 
-        async def _screen(ip, timeout=None):
-            return screen(clock[0])
+        async def _rest(ip, timeout=None):
+            return True, screen(clock[0])
 
         client = MagicMock()
         client.ensure_connected = AsyncMock()
@@ -441,13 +441,13 @@ class TestWakeIntoArtMode:
 
         async def _run():
             with patch(f"{self.MOD}._RemoteSession", _Session), \
-                 patch(f"{self.MOD}.is_screen_on", _screen), \
+                 patch(f"{self.MOD}._check_rest_state", _rest), \
                  patch(f"{self.MOD}.asyncio.sleep", new=_sleep), \
                  patch(f"{self.MOD}.asyncio.get_event_loop", return_value=loop):
                 return await frame_tv.wake_into_art_mode("192.168.1.50", client)
 
         result = asyncio.run(_run())
-        assert [e for _, e in events].count("KEY_POWER") == (0 if open_error else 1)
+        assert [e for _, e in events].count("KEY_POWER") == (0 if open_error else presses)
         assert events[-1][1] == "close"
         return result, events
 
@@ -495,7 +495,45 @@ class TestWakeIntoArtMode:
 
         result, events = self._wake(_tv)
         assert result is False
-        assert events[-1][0] < 25
+        assert events[-1][0] < 50
+
+    def test_apple_tv_taking_over_late_is_undone_at_once(self):
+        """17 December: art held 2 s, we stopped watching, then the Apple TV took over."""
+        state = {"mode": "off", "taken": 0}
+        takeovers = [7, 12, 17]
+
+        def _tv(t, asked):
+            if state["taken"] < 3 and t >= takeovers[state["taken"]]:
+                state.update(mode="off", taken=state["taken"] + 1)
+            elif asked and t >= 3:
+                state["mode"] = "on"
+            return state["mode"]
+
+        result, events = self._wake(_tv)
+        assert result is True
+        asks = [t for t, e in events if e == "ask"]
+        assert all(any(t0 <= t <= t0 + 1 for t in asks) for t0 in takeovers)
+        assert events[-1][0] >= 24
+
+    def test_woken_again_if_turned_off_in_the_meantime(self):
+        """The viewer turns the Apple TV off again, which turns the Frame off."""
+        state = {"mode": "off"}
+
+        def _tv(t, asked):
+            if 6 <= t < 15:
+                state["mode"] = "off"
+            elif asked and t >= 3:
+                state["mode"] = "on"
+            return state["mode"]
+
+        result, events = self._wake(
+            _tv, screen=lambda t: 2 <= t < 6 or t >= 15, presses=2)
+        assert result is True
+
+    def test_slow_start_does_not_get_a_second_press(self):
+        result, _ = self._wake(
+            lambda t, asked: "on" if t >= 12 else "off", screen=lambda t: t >= 12)
+        assert result is True
 
     def test_remote_connection_fails_returns_false(self):
         result, _ = self._wake(lambda t, asked: "off", open_error=OSError("refused"))

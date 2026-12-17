@@ -118,7 +118,10 @@ def test_unseen_until_art_is_on_screen():
     env.show("art", 60)
     env.show("tv", 300)
     assert env.unseen() is True
-    env.show("art", 10)
+    env.show("art", 20)      # a glimpse: the Apple TV took over again
+    env.show("tv", 20)
+    assert env.unseen() is True
+    env.show("art", 80)
     assert env.unseen() is False
 
 

@@ -1483,7 +1483,7 @@ async def set_art_mode(client: TVConnectionManager) -> None:
         raise FrameArtUploadError(f"Failed to switch {client} to art mode: {err}") from err
 
 
-# When we last sent each TV a power key, so a screen-off can be told apart from one the
+# When we last sent each TV a power key (other than to wake it into art mode), so a screen-off can be told apart from one the
 # TV or the Apple TV caused.
 _last_power_command: dict[str, float] = {}
 
@@ -1532,15 +1532,14 @@ class _RemoteSession:
     """
 
     def __init__(self, ip: str) -> None:
-        self._ip = ip
         self._remote = _make_remote(ip)
 
     async def open(self) -> None:
         self._remote.connection = await self._remote.open()
 
     async def click(self, key: str) -> None:
-        if key == "KEY_POWER":
-            _note_power_command(self._ip)
+        # Not noted as a power command: this wakes the TV, and if it goes off soon
+        # after, somebody else turned it off.
         await self._remote.send_commands([SendRemoteKey.click(key)], key_press_delay=0)
 
     async def close(self) -> None:
@@ -1562,7 +1561,10 @@ async def wake_into_art_mode(ip: str, client: "TVConnectionManager") -> bool:
     A second KEY_POWER during startup, which works by hand with the remote, had no effect
     in any of the three logged attempts.  See docs/POWER_COMMAND_RELIABILITY.md.
 
-    Returns True once art mode has held for a moment with the screen on, else False.
+    The Apple TV usually wakes too and may take the screen back, more than once, so this
+    keeps watching and asks again at once until art mode has lasted _HOLD seconds.
+
+    Returns True once art mode has lasted that long with the screen on, else False.
     """
     session = _RemoteSession(ip)
     try:
@@ -1575,11 +1577,18 @@ async def _wake_into_art_mode(
     ip: str, client: "TVConnectionManager", session: _RemoteSession
 ) -> bool:
     _STANDBY_READ_TIMEOUT = 2.5  # seconds for the standby mode read (diagnostic)
-    _REQUEST_TIMEOUT = 0.5       # seconds to wait for the TV to report art mode
+    _REQUEST_TIMEOUT = 0.2       # seconds between requests.  Keep it short: when the TV takes
+                                 # one decides whether the Apple TV gets the screen.  A late
+                                 # answer still counts, for the request then waiting.
     _STEP_TIMEOUT = 2.5          # seconds for one round, reconnecting included
-    _RETRY_INTERVAL = 0.2        # seconds between rounds
-    _HOLD = 1.5                  # seconds art mode must last; the Apple TV can still take over
-    _MAX_WAIT = 18.0             # seconds after the click before giving up
+    _ERROR_INTERVAL = 0.1        # seconds to pause after a failed request
+    _WATCH_INTERVAL = 0.2        # seconds between checks while art mode is on
+    _SCREEN_CHECK_AFTER = 6.0    # seconds without art mode before checking the screen,
+                                 # which slows the requests down
+    _HOLD = 7.0                  # seconds art mode must last.  The Apple TV took over at most
+                                 # 5.4 s after art came up (4 takeovers, December 2026)
+    _MAX_WAIT = 45.0             # seconds after the click before giving up
+    _MAX_PRESSES = 2
 
     def _now() -> float:
         return asyncio.get_event_loop().time()
@@ -1587,7 +1596,11 @@ async def _wake_into_art_mode(
     async def _standby_mode():
         async def _read():
             await client.ensure_connected(timeout=2)
-            return await client.art.get_artmode()
+            mode = await client.art.get_artmode()
+            # The channel just answered.  Without this, ensure_connected() may decide to
+            # probe it in the middle of the race below, which can cost 2 s.
+            client._last_art_ok = _now()
+            return mode
         try:
             return await asyncio.wait_for(_read(), _STANDBY_READ_TIMEOUT)
         except Exception as err:  # pylint: disable=broad-except
@@ -1612,7 +1625,11 @@ async def _wake_into_art_mode(
     )
 
     requests = 0
-    on_since = None
+    presses = 1
+    not_on_since = click
+    on_since = None       # start of the current stretch of art mode
+    was_on = False        # the screen has come on since the last press
+    off_reads = 0
     while _now() - click < _MAX_WAIT:
         ask = on_since is None
         requests += ask
@@ -1620,28 +1637,54 @@ async def _wake_into_art_mode(
             is_on = await asyncio.wait_for(_art_mode_on(ask), _STEP_TIMEOUT)
         except Exception:  # pylint: disable=broad-except
             is_on = False  # usual while the TV starts up
+            await asyncio.sleep(_ERROR_INTERVAL)
+
+        if not is_on and on_since is not None:
+            _LOGGER.info(
+                "wake_into_art_mode: %s left art mode after %.1fs (+%.1fs), asking again",
+                ip, _now() - on_since, _now() - click,
+            )
+            on_since, not_on_since = None, _now()
+            continue
+        if not is_on and _now() - not_on_since < _SCREEN_CHECK_AFTER:
+            continue
+        awake, screen_on = await _check_rest_state(ip, timeout=1)
+
         if not is_on:
-            if on_since is not None:
-                _LOGGER.info(
-                    "wake_into_art_mode: %s left art mode again (+%.1fs), asking again",
-                    ip, _now() - click,
-                )
-            on_since = None
+            pass
         elif on_since is None:
             on_since = _now()
             _LOGGER.info(
                 "wake_into_art_mode: %s reports art mode (+%.1fs, request %d)",
                 ip, on_since - click, requests,
             )
-        elif _now() - on_since >= _HOLD and await is_screen_on(ip, timeout=1):
+        elif screen_on and _now() - on_since >= _HOLD:
             _LOGGER.info(
-                "wake_into_art_mode: %s in art mode, screen on (+%.1fs)", ip, _now() - click
+                "wake_into_art_mode: %s settled in art mode (+%.1fs)", ip, _now() - click
             )
             return True
-        await asyncio.sleep(_RETRY_INTERVAL)
+
+        # Turned off again during this (the Apple TV took over and was then turned off).
+        # Only after the screen has been on: while the TV starts, a press would undo ours.
+        if screen_on:
+            was_on = True
+        off_reads = off_reads + 1 if was_on and awake and not screen_on else 0
+        if off_reads >= 2 and presses < _MAX_PRESSES:
+            _LOGGER.info(
+                "wake_into_art_mode: %s went off again (+%.1fs), waking it", ip, _now() - click
+            )
+            try:
+                await session.click("KEY_POWER")
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning("wake_into_art_mode: KEY_POWER failed for %s: %s", ip, err)
+                return False
+            presses += 1
+            on_since, was_on, off_reads, not_on_since = None, False, 0, _now()
+        if is_on:
+            await asyncio.sleep(_WATCH_INTERVAL)
 
     _LOGGER.warning(
-        "wake_into_art_mode: art mode not confirmed for %s (+%.1fs, %d requests)",
+        "wake_into_art_mode: art mode did not settle for %s (+%.1fs, %d requests)",
         ip, _now() - click, requests,
     )
     return False
