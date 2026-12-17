@@ -74,3 +74,45 @@ def test_a_failed_attempt_does_not_block_the_next():
 
     log = _run([False], lambda h, e: [_twice(h, e)], error=RuntimeError("boom"))
     assert log == ["switch", "switch"]
+
+
+def _events(jobs, *, ok=True):
+    hass, entry = _setup()
+
+    async def _switch(*args):
+        await asyncio.sleep(0.02)
+        return ok
+
+    async def _main():
+        await asyncio.gather(*jobs(hass, entry))
+
+    async def _rest(ip, timeout):
+        return True, False
+
+    with patch.object(art_mode_return, "check_rest_state", _rest), \
+         patch.object(art_mode_return, "_async_switch_to_art_mode", _switch):
+        asyncio.run(_main())
+    return [call.args for call in hass.bus.async_fire.call_args_list]
+
+
+def _standby(hass, entry):
+    return async_return_to_art_mode(hass, entry, "tv1", going_to_standby=True)
+
+
+def _button(hass, entry):
+    return async_return_to_art_mode(hass, entry, "tv1")
+
+
+def test_event_after_the_tv_was_turned_off_and_brought_back():
+    for jobs in ([_standby], [_standby, _button], [_button, _standby]):
+        events = _events(lambda h, e: [job(h, e) for job in jobs])
+        assert len(events) == 1
+        name, data = events[0]
+        assert name == "frame_art_shuffler_returned_to_art"
+        assert data["tv_id"] == "tv1" and data["name"] == "Kitchen" and data["seconds"] >= 0
+
+
+def test_no_event_for_the_button_or_a_failure():
+    assert _events(lambda h, e: [_button(h, e)]) == []
+    assert _events(lambda h, e: [_standby(h, e)], ok=False) == []
+    assert _events(lambda h, e: [_button(h, e), _standby(h, e)], ok=False) == []

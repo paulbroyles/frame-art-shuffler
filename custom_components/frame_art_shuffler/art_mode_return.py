@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -19,6 +20,8 @@ from .frame_tv import FrameArtError, check_rest_state, set_art_mode, tv_on, wake
 
 _LOGGER = logging.getLogger(__name__)
 
+EVENT_RETURNED_TO_ART = f"{DOMAIN}_returned_to_art"
+
 _SCREEN_OFF_POLL = 0.3       # seconds
 _SCREEN_OFF_MAX_WAIT = 15.0  # seconds
 
@@ -26,7 +29,25 @@ _SCREEN_OFF_MAX_WAIT = 15.0  # seconds
 async def async_return_to_art_mode(
     hass: HomeAssistant, entry: ConfigEntry, tv_id: str, *, going_to_standby: bool = False
 ) -> None:
-    """Switch the TV to art mode, waking it if needed.
+    """Switch the TV to art mode, waking it if needed (see _async_return).
+
+    After a return that followed a standby announcement, fires EVENT_RETURNED_TO_ART: waking
+    the TV also woke whatever turned it off, and an automation can put that back to sleep.
+    """
+    started = time.monotonic()
+    if not await _async_return(hass, entry, tv_id, going_to_standby) or not going_to_standby:
+        return
+    hass.bus.async_fire(EVENT_RETURNED_TO_ART, {
+        "tv_id": tv_id,
+        "name": (get_tv_config(entry, tv_id) or {}).get("name", tv_id),
+        "seconds": round(time.monotonic() - started, 1),  # since the TV announced standby
+    })
+
+
+async def _async_return(
+    hass: HomeAssistant, entry: ConfigEntry, tv_id: str, going_to_standby: bool
+) -> bool:
+    """Returns True if the TV ended up in art mode.
 
     going_to_standby: the TV has only announced standby, so wait for its screen to go off
     first.  If an attempt is already running, this waits for that one instead.
@@ -37,22 +58,25 @@ async def async_return_to_art_mode(
     if running is not None:
         _LOGGER.debug("Already returning %s to art mode", tv_id)
         await running.wait()
-        return
+        return data.get("art_mode_returned", {}).get(tv_id, False)
 
     # Silent shuffles wait for this event (see async_wait_for_art_mode_return): they use
     # the same connection, and the wake sequence is a race against CEC.
     done = returning[tv_id] = asyncio.Event()
+    results = data.setdefault("art_mode_returned", {})  # for those waiting on this attempt
+    results[tv_id] = False
     try:
         tv_config = get_tv_config(entry, tv_id) or {}
         tv_name = tv_config.get("name", tv_id)
         tv_ip = tv_config.get("ip")
         if not tv_ip:
             _LOGGER.error("Cannot switch %s to art mode: missing IP address in config", tv_name)
-            return
+            return False
         if going_to_standby and not await _async_screen_went_off(tv_ip):
             _LOGGER.info("%s announced standby but its screen stayed on; leaving it", tv_name)
-            return
-        await _async_switch_to_art_mode(hass, entry, tv_id, tv_name, tv_ip, tv_config.get("mac"))
+            return False
+        results[tv_id] = await _async_switch_to_art_mode(hass, entry, tv_id, tv_name, tv_ip, tv_config.get("mac"))
+        return results[tv_id]
     finally:
         done.set()
         if returning.get(tv_id) is done:
@@ -73,7 +97,7 @@ async def _async_screen_went_off(tv_ip: str) -> bool:
 
 async def _async_switch_to_art_mode(
     hass: HomeAssistant, entry: ConfigEntry, tv_id: str, tv_name: str, tv_ip: str, tv_mac: str | None
-) -> None:
+) -> bool:
     try:
         data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
         client = data.get("art_clients", {}).get(tv_id)
@@ -105,7 +129,7 @@ async def _async_switch_to_art_mode(
                 if ok:
                     _LOGGER.info(f"{tv_name} in art mode after wake sequence")
                     log_activity(hass, entry.entry_id, tv_id, "screen_on", "Art Mode")
-                    return
+                    return True
                 # wake_into_art_mode() failed or timed out — fall through to retry loop
 
             # Retry ensure_connected + set_art_mode until TV responds (up to 60s).
@@ -122,7 +146,7 @@ async def _async_switch_to_art_mode(
                         "screen_on",
                         "Art Mode",
                     )
-                    return
+                    return True
                 except Exception as err:
                     last_err = err
                     _LOGGER.debug(f"{tv_name} not ready yet ({err}), retrying...")
@@ -145,5 +169,7 @@ async def _async_switch_to_art_mode(
             "screen_on",
             "Art Mode",
         )
+        return True
     except FrameArtError as err:
         _LOGGER.error(f"Failed to switch {tv_name} to art mode: {err}")
+        return False

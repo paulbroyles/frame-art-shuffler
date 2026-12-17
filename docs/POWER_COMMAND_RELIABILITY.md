@@ -195,6 +195,15 @@ startup animation appears sends the TV to art mode before it wakes the Apple TV.
 here 1.7-1.9 s after the first press it did nothing, three times out of three (December
 2026), and waiting for it delayed the `set_artmode` that did work by 10 s.
 
+**Putting the Apple TV back to sleep.** Waking the TV wakes the Apple TV every time, and when
+art mode wins it stays awake behind the art, so the next press of power on its remote puts
+it to sleep instead of showing it. After a return that followed a standby announcement the
+integration fires `frame_art_shuffler_returned_to_art` (`tv_id`, `name`, `seconds` since the
+announcement). An automation can then call `media_player.turn_off` on the Apple TV, if it
+went from off to awake within that time and is not playing. Not `remote.turn_off`: that only
+disconnects Home Assistant. An Apple TV going to sleep behind art left the TV on art in 4 of
+4 cases (2026-12-17).
+
 **New art on coming back.** After 2 minutes in TV mode the staged image is selected
 without being shown, once per viewing (`background_shuffle.py`), and the silent shuffle at
 the next screen-off is skipped because that picture has not been seen. It is also skipped
