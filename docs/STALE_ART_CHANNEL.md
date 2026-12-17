@@ -79,3 +79,22 @@ is healthy (normal round-trip to TV). When the connection is stale it adds ~2 s
 All callers of `ensure_connected()` benefit automatically without any changes.
 
 See `TVConnectionManager.ensure_connected()` in `frame_tv.py`.
+
+### Jams that were our own doing (2026-12-17)
+
+Symptom: the Frame wakes normally, but every art request times out until it next sleeps,
+and the screen-off shuffle is then skipped with "screen is off and no image is staged".
+
+A short silence from the TV can start it, but our client kept it going. Several tasks share
+one art connection. When one closed it while another was reconnecting, the first went on to
+wait for the *new* connection's receive loop, which never ends, and then dropped that
+connection. The screen poll hung on this each time, before the step that stages the next
+image. Against a fake TV that stopped answering for 160 s and then recovered, the old client
+stayed stuck for the rest of the test.
+
+The log signature is "Art mode check failed" then "Art channel probe failed" every 10 s
+with no "Orientation check failed" lines, then a burst of those in the same second once the
+TV sleeps.
+
+Fixed in `close()` (vendored), `_FrameArtClient` and `ensure_connected()`; see
+`docs/VENDORING.md`. The screen poll also runs only one orientation check at a time.

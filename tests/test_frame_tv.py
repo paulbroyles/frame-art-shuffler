@@ -390,6 +390,122 @@ class TestReconnectResetsArtService:
         art.start_listening.assert_awaited_once()
 
 
+class _FakeConnection:
+    """Stands in for a websocket: recv() waits until it is closed, close() can be held up."""
+
+    def __init__(self):
+        from websockets.protocol import State
+
+        self.state = State.OPEN
+        self.gone = asyncio.Event()
+        self.may_close = asyncio.Event()
+        self.may_close.set()
+
+    async def recv(self):
+        await self.gone.wait()
+        raise RuntimeError("closed")
+
+    async def close(self):
+        from websockets.protocol import State
+
+        await self.may_close.wait()
+        self.state = State.CLOSED
+        self.gone.set()
+
+
+class TestSharedConnection:
+    """Tasks reconnecting at the same time must not break each other's connection.
+
+    When they did, requests timed out and the screen poll hung until the TV next slept,
+    so nothing was staged and the screen-off shuffle was skipped (2026-12-17).
+    """
+
+    def _client(self, opened):
+        from custom_components.frame_art_shuffler.frame_tv import _FrameArtClient
+
+        client = _FrameArtClient(host="192.0.2.1", port=8002, timeout=1)
+
+        async def _open():
+            await asyncio.sleep(0)
+            client.connection = _FakeConnection()
+            opened.append(client.connection)
+            return client.connection
+
+        client.open = _open
+        client.get_artmode = AsyncMock(return_value="on")
+        return client
+
+    def test_close_leaves_a_newer_connection_alone(self):
+        async def _run():
+            opened = []
+            client = self._client(opened)
+            await client.start_listening()
+            opened[0].may_close.clear()  # the TV is slow to answer the close
+            closing = asyncio.create_task(client.close())
+            await asyncio.sleep(0)
+
+            await client.start_listening()  # another task reconnects meanwhile
+            opened[0].may_close.set()
+            await asyncio.wait_for(closing, 1)  # used to wait on the new listener forever
+
+            assert client.connection is opened[1]
+            assert client.is_listening()
+            await client.close()
+
+        asyncio.run(_run())
+
+    def test_concurrent_reconnects_share_one_connection(self):
+        async def _run():
+            opened = []
+            client = self._client(opened)
+            await asyncio.gather(*(client.start_listening() for _ in range(5)))
+            assert len(opened) == 1
+            assert client.is_listening()
+            await client.close()
+
+        asyncio.run(_run())
+
+    def test_listens_to_the_new_connection_when_an_old_listener_is_left(self):
+        async def _run():
+            opened = []
+            client = self._client(opened)
+            await client.start_listening()
+            client.connection = _FakeConnection()
+            assert not client.is_listening()
+            await client.start_listening()
+            assert client.is_listening()
+            await client.close()
+            opened[0].gone.set()
+
+        asyncio.run(_run())
+
+    def test_failed_probe_does_not_close_a_replaced_connection(self):
+        from custom_components.frame_art_shuffler.frame_tv import TVConnectionManager
+
+        async def _run():
+            opened = []
+            mgr = TVConnectionManager("192.0.2.1")
+            mgr._art = art = self._client(opened)
+            await art.start_listening()
+
+            async def _probe():
+                await art.close()
+                await art._connect_and_listen()
+                raise RuntimeError("no answer on the old connection")
+
+            art.get_artmode = _probe
+            with patch(
+                "custom_components.frame_art_shuffler.frame_tv._ensure_token", new=AsyncMock(),
+            ):
+                await mgr.ensure_connected()
+            assert len(opened) == 2
+            assert art.connection is opened[1]
+            assert art.is_listening()
+            await art.close()
+
+        asyncio.run(_run())
+
+
 class TestFrameArtClientFileIO:
     """Token and image reads happen in an executor, not on the event loop."""
 

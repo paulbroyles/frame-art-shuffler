@@ -22,10 +22,11 @@ Each one is marked with a `vendored` comment in the source. Re-apply them after 
    (`from .event import …`). The absolute import fails when the package is vendored.
 2. **`async_remote.py`**: `async_timeout.timeout` is replaced with `asyncio.timeout`, so
    there's no dependency on the deprecated `async_timeout` package.
-3. **`async_connection.py` `close()`**: wrapped in try/finally, and errors from the
-   receive loop are suppressed, so a failed close or a cancelled loop can't leave a dead
-   `connection` set. This carries forward our 3.0.5 patch (`2cfbef9`); 4.4.0 already
-   catches errors inside the loop itself.
+3. **`async_connection.py` `close()`**: lets go of `connection` and `_recv_loop` before
+   awaiting anything, and suppresses errors from the receive loop. Upstream looks at
+   `self` again after waiting for the TV to answer the close; if another task has
+   reconnected by then, it waits forever on the new receive loop and discards the new
+   connection. (Also covers our 3.0.5 patch `2cfbef9`.)
 
 ### Behaviour handled in `frame_tv.py` instead of patched
 - **No answer to `select_image` / `delete_list` raises.** Upstream sends both as
@@ -37,6 +38,11 @@ Each one is marked with a `vendored` comment in the source. Re-apply them after 
   `TVConnectionManager.ensure_connected()` judges staleness itself (with the
   `get_artmode()` probe), so it calls `reset_art_service()` before opening a fresh
   connection.
+- **One connection, always listened to.** Several tasks share the art client. Upstream
+  doesn't guard against two of them reconnecting at once, which can leave a connection
+  open with nothing reading its replies. `_FrameArtClient` opens and listens under a lock
+  (`_connect_and_listen()`) and checks that the receive loop belongs to the current
+  connection (`is_listening()`).
 - **No file I/O on the event loop.** Upstream reads the token file (on every
   connection) and image files (in `upload`) with plain `open()`, which HA 2026.12 flags.
   `_FrameArtClient.load_token()` reads the token in an executor before each connect,
@@ -65,5 +71,5 @@ Each one is marked with a `vendored` comment in the source. Re-apply them after 
    `select_image` / `delete_list` are still `no_reply`.
 5. Check for new absolute `samsungframetv.` imports and new third-party imports (we rely
    on HA providing `aiohttp`, `websockets>=13`, `requests` and `cryptography`).
-6. Run `pytest`. `TestFrameArtClientNoAnswer`, `TestFrameArtClientFileIO` and
-   `TestReconnectResetsArtService` cover the items above.
+6. Run `pytest`. `TestFrameArtClientNoAnswer`, `TestFrameArtClientFileIO`,
+   `TestReconnectResetsArtService` and `TestSharedConnection` cover the items above.

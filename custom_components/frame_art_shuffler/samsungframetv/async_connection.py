@@ -229,18 +229,17 @@ class SamsungTVWSAsyncConnection(connection.SamsungTVWSBaseConnection):
             reconnect.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reconnect
-        # vendored (frame_art_shuffler): try/finally so a failed close or a cancelled
-        # receive loop can't leave a dead connection in place
-        try:
-            if self.is_alive():
-                assert self.connection
-                await self.connection.close()
-            if self._recv_loop and self._recv_loop is not asyncio.current_task():
-                with contextlib.suppress(Exception):
-                    await self._recv_loop
-        finally:
-            self._recv_loop = None
-            self.connection = None
+        # vendored (frame_art_shuffler): let go of the connection and its receive loop before
+        # awaiting anything. Another task can reconnect while we wait for the TV to answer the
+        # close; looking at self again after that would wait on (forever) and then discard the
+        # new, healthy connection.
+        connection, self.connection = self.connection, None
+        recv_loop, self._recv_loop = self._recv_loop, None
+        if connection is not None and connection.state is not State.CLOSED:
+            await connection.close()
+        if recv_loop and recv_loop is not asyncio.current_task():
+            with contextlib.suppress(Exception):
+                await recv_loop
         _LOGGING.debug("Connection closed.")
 
     async def pair(self, timeout: float = PAIRING_TIMEOUT, force: bool = False) -> Optional[str]:

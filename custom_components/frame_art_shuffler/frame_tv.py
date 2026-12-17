@@ -18,13 +18,14 @@ All TV operations use the async samsungframetv library and are native async.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import socket
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
 
@@ -36,17 +37,19 @@ import aiohttp
 try:
     from .samsungframetv import art_commands
     from .samsungframetv.async_art import SamsungTVAsyncArt
+    from .samsungframetv.async_connection import SamsungTVWSAsyncConnection
     from .samsungframetv.async_remote import SamsungTVWSAsyncRemote
     from .samsungframetv.async_rest import SamsungTVAsyncRest
     from .samsungframetv.remote import SendRemoteKey
-    from .samsungframetv.exceptions import UnauthorizedError
+    from .samsungframetv.exceptions import SamsungTVError, UnauthorizedError
 except ImportError:
     from samsungframetv import art_commands
     from samsungframetv.async_art import SamsungTVAsyncArt
+    from samsungframetv.async_connection import SamsungTVWSAsyncConnection
     from samsungframetv.async_remote import SamsungTVWSAsyncRemote
     from samsungframetv.async_rest import SamsungTVAsyncRest
     from samsungframetv.remote import SendRemoteKey
-    from samsungframetv.exceptions import UnauthorizedError
+    from samsungframetv.exceptions import SamsungTVError, UnauthorizedError
 
 from .const import DEFAULT_PORT, DEFAULT_TIMEOUT
 
@@ -206,6 +209,56 @@ class _FrameArtClient(SamsungTVAsyncArt):
         reply = await self._run(art_commands.delete_list(content_ids))
         return self._check_reply(reply)
 
+    # -- one connection, always listened to ----------------------------------------
+    # Several tasks share this client (the screen poll, artwork checks, shuffles).  In
+    # samsungframetv, two of them reconnecting at once can leave a connection open with
+    # nothing listening on it, so every request times out as if the TV were not answering.
+
+    _listening_on: Any = None  # the connection the receive loop belongs to
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._listen_lock = asyncio.Lock()
+
+    def is_listening(self) -> bool:
+        """True when the current connection is open and its replies are being read."""
+        return (
+            self.is_alive()
+            and self._recv_loop is not None
+            and not self._recv_loop.done()
+            and self._listening_on is self.connection
+        )
+
+    async def _connect_and_listen(self) -> bool:
+        """Open the connection if needed and listen to it.  False if already listening."""
+        async with self._listen_lock:
+            if self.is_listening():
+                return False
+            self._recv_loop = None  # finished, or reading a connection we no longer use
+            if not self.is_alive():
+                await self.open()
+            await SamsungTVWSAsyncConnection.start_listening(self, self.process_event)
+            self._listening_on = self.connection
+            return True
+
+    async def start_listening(self) -> bool:
+        if not await self._connect_and_listen():
+            return False
+        with contextlib.suppress(SamsungTVError, AssertionError):
+            await self.get_artmode()
+        return True
+
+    async def _reconnect(self) -> None:
+        """The connection dropped while sending: replace it, unless another task already has."""
+        if not self.is_listening():
+            self._closing_internally = True
+            try:
+                with contextlib.suppress(Exception):
+                    await self.close()
+            finally:
+                self._closing_internally = False
+        await self._connect_and_listen()
+
     # -- keep file I/O off the event loop (HA flags blocking open() calls) --------
     # samsungframetv reads the token file and image files with plain open().  We
     # load the token in an executor before connecting (load_token) and serve it from
@@ -354,6 +407,7 @@ class TVConnectionManager:
             if now - self._last_art_ok < self._PROBE_SKIP_WINDOW:
                 _LOGGER.debug("Art probe skipped for %s (last ok %.1fs ago)", self, now - self._last_art_ok)
                 return
+            probed = self._art.connection
             try:
                 await asyncio.wait_for(self._art.get_artmode(), timeout=2.0)
                 self._last_art_ok = now
@@ -371,7 +425,9 @@ class TVConnectionManager:
                             self._on_stale_onset()
                         except Exception:  # pylint: disable=broad-except
                             pass
-                await self.async_close()
+                # Another task may have reconnected meanwhile; don't close its connection.
+                if self._art.connection is probed:
+                    await self.async_close()
 
         async with self._lock:
             if self._art.is_alive():

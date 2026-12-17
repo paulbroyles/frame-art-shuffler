@@ -87,6 +87,8 @@ async def async_setup_entry(
     unsubscribe = coordinator.async_add_listener(_handle_coordinator_update)
     entry.async_on_unload(unsubscribe)
 
+    orientation_checks: set[str] = set()  # TVs with an orientation check in progress
+
     # Set up polling for TV status
     async def async_poll_tv_status(_now: Any) -> None:
         """Poll all TVs for their current status."""
@@ -129,10 +131,16 @@ async def async_setup_entry(
                     await recorder.async_screen_off_polled(tv_id, tv_name, ip)
 
             # Check orientation via art WebSocket (retain last known value on failure)
+            # One check at a time: with the TV asleep each can outlast the poll interval,
+            # and a backlog would all hit the TV at the moment it wakes.
             client = data.get("art_clients", {}).get(tv_id)
-            if client:
+            if client and tv_id not in orientation_checks:
                 old_orientation = tv_status_cache[tv_id].get("orientation")
-                orientation = await get_tv_orientation(client)
+                orientation_checks.add(tv_id)
+                try:
+                    orientation = await get_tv_orientation(client)
+                finally:
+                    orientation_checks.discard(tv_id)
                 if orientation is not None and orientation != old_orientation:
                     tv_status_cache[tv_id]["orientation"] = orientation
                     async_dispatcher_send(
