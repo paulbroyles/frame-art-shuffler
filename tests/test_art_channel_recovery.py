@@ -515,6 +515,41 @@ class TestWakeIntoArtMode:
         assert all(any(t0 <= t <= t0 + 1 for t in asks) for t0 in takeovers)
         assert events[-1][0] >= 24
 
+    def test_unanswered_check_is_not_a_takeover(self):
+        """17 December, cycle 5: one check went unanswered while art stayed on, and the TV
+        does not answer a request for the mode it is already in."""
+        state = {"mode": "off"}
+
+        def _tv(t, asked):
+            if 4.5 <= t < 7:
+                raise TimeoutError
+            if asked:
+                if state["mode"] == "on" or t < 3:
+                    return None
+                state["mode"] = "on"
+            return state["mode"]
+
+        result, events = self._wake(_tv)
+        assert result is True
+        assert events[-1][0] < 13
+
+    def test_notices_art_mode_when_the_request_is_not_confirmed(self):
+        """After a takeover, art came back but the TV never confirmed the request."""
+        state = {"mode": "off", "taken": False}
+
+        def _tv(t, asked):
+            if t >= 6 and not state["taken"]:
+                state.update(mode="off", taken=True)
+            elif asked and t >= 3:
+                first = not state["taken"] and state["mode"] == "off"
+                state["mode"] = "on"
+                return "on" if first else None
+            return state["mode"]
+
+        result, events = self._wake(_tv)
+        assert result is True
+        assert events[-1][0] < 17
+
     def test_woken_again_if_turned_off_in_the_meantime(self):
         """The viewer turns the Apple TV off again, which turns the Frame off."""
         state = {"mode": "off"}

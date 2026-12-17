@@ -970,8 +970,9 @@ async def async_shuffle_tv(
             # Decide before waiting: once the return is done the art has been on screen.
             screen_off = entry_data.get("tv_status_cache", {}).get(tv_id, {}).get("screen_on") is False
             background_shuffle = entry_data.get("background_shuffle")
-            if screen_off and background_shuffle and background_shuffle.art_unseen(tv_id):
-                message = "Shuffle skipped: the art was already changed while the TV was in use"
+            skip = background_shuffle.skip_reason(tv_id) if screen_off and background_shuffle else None
+            if skip:
+                message = f"Shuffle skipped: {skip}"
                 _LOGGER.info("%s (%s)", message, tv_name)
                 log_activity(hass, entry.entry_id, tv_id, "shuffle_skipped", message)
                 _notify("skipped", message)

@@ -56,6 +56,8 @@ class ScreenOffRecorder:
         self._art_since: dict[str, float] = {}   # tv_id -> start of the current art display
         self._art_seen: dict[str, float] = {}    # tv_id -> when art last counted as seen
         self._in_standby: dict[str, float] = {}  # tv_id -> when it went
+        # tv_id -> (when the screen last went off, length of the viewing that ended, if any)
+        self._ended: dict[str, tuple[float, float | None]] = {}
 
     def note_mode(self, tv_id: str, art_mode: bool | None) -> None:
         """Remember the mode.  Ignored in standby, where the TV's answer differs."""
@@ -82,8 +84,19 @@ class ScreenOffRecorder:
         """When art was last on the screen, not counting displays under a minute."""
         return self._art_seen.get(tv_id)
 
+    def ended_viewing(self, tv_id: str, max_age: float) -> float | None:
+        """Seconds of TV before the screen went off, or None if that was art or not recent."""
+        when, length = self._ended.get(tv_id, (None, None))
+        if when is None or time.monotonic() - when > max_age:
+            return None
+        return length
+
     def _enter_standby(self, tv_id: str) -> None:
-        self._in_standby[tv_id] = time.monotonic()
+        now = time.monotonic()
+        if tv_id not in self._in_standby:  # the second signal of a screen-off knows less
+            since = self._tv_since.get(tv_id)
+            self._ended[tv_id] = (now, None if since is None else now - since)
+        self._in_standby[tv_id] = now
         self._tv_since.pop(tv_id, None)
         self._art_since.pop(tv_id, None)
 
@@ -93,6 +106,7 @@ class ScreenOffRecorder:
             data = json.loads(response["data"])
         except (KeyError, TypeError, ValueError):
             return
+        _LOGGER.debug("TV event for %s: %s %s", tv_id, data.get("event"), data.get("status", ""))
         if data.get("event") == "wakeup":
             self._in_standby.pop(tv_id, None)
         elif data.get("event") == "art_mode_changed":

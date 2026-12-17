@@ -1637,6 +1637,8 @@ async def _wake_into_art_mode(
                                  # one decides whether the Apple TV gets the screen.  A late
                                  # answer still counts, for the request then waiting.
     _STEP_TIMEOUT = 2.5          # seconds for one round, reconnecting included
+    _READ_TIMEOUT = 0.6          # seconds to wait for the mode
+    _READ_INTERVAL = 1.0         # seconds between reads while asking
     _ERROR_INTERVAL = 0.1        # seconds to pause after a failed request
     _WATCH_INTERVAL = 0.2        # seconds between checks while art mode is on
     _SCREEN_CHECK_AFTER = 6.0    # seconds without art mode before checking the screen,
@@ -1662,11 +1664,19 @@ async def _wake_into_art_mode(
         except Exception as err:  # pylint: disable=broad-except
             return f"unknown ({type(err).__name__})"
 
-    async def _art_mode_on(ask: bool) -> bool:
+    async def _ask() -> bool:
+        """Ask for art mode.  False also when it was on already: the TV may not answer then."""
         await client.ensure_connected(timeout=2)
-        if ask:
-            return await client.art.set_artmode(_ART_MODE_ON, timeout=_REQUEST_TIMEOUT)
-        return await client.art.get_artmode() == _ART_MODE_ON
+        return await client.art.set_artmode(_ART_MODE_ON, timeout=_REQUEST_TIMEOUT)
+
+    async def _read() -> Optional[bool]:
+        """Whether art mode is on, or None if the TV doesn't say."""
+        try:
+            await asyncio.wait_for(client.ensure_connected(timeout=2), _STEP_TIMEOUT)
+            mode = await asyncio.wait_for(client.art.get_artmode(), _READ_TIMEOUT)
+        except Exception:  # pylint: disable=broad-except
+            return None
+        return mode == _ART_MODE_ON
 
     # Connect everything before the click: once the TV starts waking, the clock is running.
     try:
@@ -1684,32 +1694,45 @@ async def _wake_into_art_mode(
     presses = 1
     not_on_since = click
     on_since = None       # start of the current stretch of art mode
+    had_art = False       # art mode has been on since the click
+    last_read = click
     was_on = False        # the screen has come on since the last press
     off_reads = 0
     while _now() - click < _MAX_WAIT:
-        ask = on_since is None
-        requests += ask
-        try:
-            is_on = await asyncio.wait_for(_art_mode_on(ask), _STEP_TIMEOUT)
-        except Exception:  # pylint: disable=broad-except
-            is_on = False  # usual while the TV starts up
-            await asyncio.sleep(_ERROR_INTERVAL)
+        is_on = None if on_since is None else await _read()
+        if is_on is None:
+            # Not on yet, or no answer.  No answer is not proof that art mode is gone, but it
+            # is usual while the Apple TV takes over, so ask (harmless if it is still on).
+            requests += 1
+            try:
+                is_on = await asyncio.wait_for(_ask(), _STEP_TIMEOUT) or None
+            except Exception:  # pylint: disable=broad-except
+                await asyncio.sleep(_ERROR_INTERVAL)  # usual while the TV starts up
+            # The TV may not answer a request for the mode it is already in, so look as well.
+            # Not while it starts up: that would only slow the requests down.
+            if (
+                is_on is None and on_since is None
+                and (had_art or _now() - click >= _SCREEN_CHECK_AFTER)
+                and _now() - last_read >= _READ_INTERVAL
+            ):
+                is_on = await _read()
+                last_read = _now()
 
-        if not is_on and on_since is not None:
+        if is_on is False and on_since is not None:
             _LOGGER.info(
                 "wake_into_art_mode: %s left art mode after %.1fs (+%.1fs), asking again",
                 ip, _now() - on_since, _now() - click,
             )
-            on_since, not_on_since = None, _now()
+            on_since, not_on_since, last_read = None, _now(), _now()
             continue
-        if not is_on and _now() - not_on_since < _SCREEN_CHECK_AFTER:
+        if on_since is None and not is_on and _now() - not_on_since < _SCREEN_CHECK_AFTER:
             continue
         awake, screen_on = await _check_rest_state(ip, timeout=1)
 
         if not is_on:
             pass
         elif on_since is None:
-            on_since = _now()
+            on_since, had_art = _now(), True
             _LOGGER.info(
                 "wake_into_art_mode: %s reports art mode (+%.1fs, request %d)",
                 ip, on_since - click, requests,

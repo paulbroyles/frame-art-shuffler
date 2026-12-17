@@ -2,7 +2,8 @@
 
 Once the TV has shown TV (the Apple TV, say) for a couple of minutes, the staged image is
 selected without being shown.  That happens once per viewing, and the shuffle at the next
-screen-off is then skipped, because nobody has seen the new picture yet.
+screen-off is then skipped, because nobody has seen the new picture yet.  It is skipped
+after a shorter viewing too: the art was away too briefly to change.
 
 Whether this model can select an image without leaving TV mode is not documented, so each
 run checks.  If the TV jumps to art mode it is sent straight back, and the feature turns
@@ -29,6 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _MIN_TV_TIME = 120      # seconds of TV before the art is changed
 _MODE_MAX_AGE = 15      # seconds; an older reading may be out of date
+_ENDED_MAX_AGE = 30     # seconds after the screen went off that a shuffle belongs to it
 _WATCH_CHECKS = 5       # mode checks after the change...
 _WATCH_INTERVAL = 1.0   # ...and seconds between them
 
@@ -56,6 +58,15 @@ class BackgroundShuffle:
             return False
         seen = self._recorder.art_seen_at(tv_id)
         return seen is None or seen < changed
+
+    def skip_reason(self, tv_id: str) -> str | None:
+        """Why a shuffle at screen-off should not run, or None if it should."""
+        if self.art_unseen(tv_id):
+            return "the art was already changed while the TV was in use"
+        viewing = self._recorder.ended_viewing(tv_id, _ENDED_MAX_AGE)
+        if viewing is not None and viewing < _MIN_TV_TIME:
+            return "the TV was in use for less than 2 minutes"
+        return None
 
     def check(self, tv_id: str, tv_name: str) -> None:
         """Start a background shuffle if it is time.  Called by each screen check, screen on."""

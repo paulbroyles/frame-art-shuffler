@@ -125,6 +125,24 @@ def test_unseen_until_art_is_on_screen():
     assert env.unseen() is False
 
 
+@pytest.mark.parametrize("before,seconds,skipped", [
+    ("tv", 60, True),     # the art was away for under 2 minutes
+    ("tv", 300, False),   # long enough, and the background change failed
+    ("art", 60, False),   # an ordinary screen-off
+])
+def test_screen_off_after_a_brief_viewing_does_not_shuffle(before, seconds, skipped):
+    env = _Env(shuffle_ok=False)
+    env.show("art", 60)
+    env.show(before, seconds)
+    with patch.object(bg.time, "monotonic", lambda: env.now):
+        env.recorder._enter_standby(TV)   # the TV announces it...
+        env.now += 5
+        env.recorder._enter_standby(TV)   # ...and the screen check sees it
+        assert (env.bg.skip_reason(TV) is not None) is skipped
+        env.now += 60                     # a later press of the button is not affected
+        assert env.bg.skip_reason(TV) is None
+
+
 def test_not_unseen_if_the_change_failed():
     env = _Env(shuffle_ok=False)
     env.show("tv", 300)
@@ -148,7 +166,7 @@ def _shuffle(*, background=False, unseen=True, screen=False):
     hass = MagicMock()
     hass.data = {"frame_art_shuffler": {"e1": {
         "tv_status_cache": {TV: {"screen_on": screen}},
-        "background_shuffle": MagicMock(art_unseen=lambda tv_id: unseen),
+        "background_shuffle": MagicMock(skip_reason=lambda tv_id: "unseen" if unseen else None),
     }}}
     with patch.object(shuffle, "_async_shuffle_tv_inner", inner), \
          patch.object(shuffle, "log_activity"), \

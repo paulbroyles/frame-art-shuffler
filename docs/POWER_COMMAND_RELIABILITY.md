@@ -184,6 +184,12 @@ and asks again at once, until art mode has lasted 7 s (the longest it lasted bef
 the meantime it is woken once more. Switching to the Apple TV on purpose within those 7 s
 is therefore undone.
 
+The TV doesn't always answer. An unanswered check is not counted as a takeover, though art
+mode is requested again in case it is. The TV may also not confirm a request for the mode it
+is already in, so once art mode has been on, the mode is read about once a second as well.
+Without that, one unanswered check on 2026-12-17 led to 38 s of requests with art probably
+on screen, and held up the shuffle.
+
 **What did not work: a second `KEY_POWER`.** By hand, pressing power again the instant the
 startup animation appears sends the TV to art mode before it wakes the Apple TV. Sent from
 here 1.7-1.9 s after the first press it did nothing, three times out of three (December
@@ -191,8 +197,9 @@ here 1.7-1.9 s after the first press it did nothing, three times out of three (D
 
 **New art on coming back.** After 2 minutes in TV mode the staged image is selected
 without being shown, once per viewing (`background_shuffle.py`), and the silent shuffle at
-the next screen-off is skipped because that picture has not been seen. It is unconfirmed
-that this TV can do that without leaving TV mode. If it jumps to art mode it is sent back
+the next screen-off is skipped because that picture has not been seen. It is also skipped
+after less than 2 minutes of TV, so that the art someone just left is still there. The
+Frame did this without leaving TV mode when tested (2026-12-17). If it jumps to art mode it is sent back
 and the feature turns itself off for that TV, recorded in
 `.storage/frame_art_shuffler_background_shuffle`.
 
