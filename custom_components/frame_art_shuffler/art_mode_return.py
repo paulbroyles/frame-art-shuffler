@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from functools import partial
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -65,6 +66,7 @@ async def _async_return(
     done = returning[tv_id] = asyncio.Event()
     results = data.setdefault("art_mode_returned", {})  # for those waiting on this attempt
     results[tv_id] = False
+    return_log = None
     try:
         tv_config = get_tv_config(entry, tv_id) or {}
         tv_name = tv_config.get("name", tv_id)
@@ -72,12 +74,21 @@ async def _async_return(
         if not tv_ip:
             _LOGGER.error("Cannot switch %s to art mode: missing IP address in config", tv_name)
             return False
+        if going_to_standby:
+            recorder, return_log = data.get("screen_off_recorder"), data.get("return_log")
+            if return_log:
+                viewing = recorder.ended_viewing(tv_id, _SCREEN_OFF_MAX_WAIT) if recorder else None
+                return_log.start(tv_id, tv_name, viewing)
         if going_to_standby and not await _async_screen_went_off(tv_ip):
             _LOGGER.info("%s announced standby but its screen stayed on; leaving it", tv_name)
             return False
         results[tv_id] = await _async_switch_to_art_mode(hass, entry, tv_id, tv_name, tv_ip, tv_config.get("mac"))
         return results[tv_id]
     finally:
+        if return_log:
+            entry.async_create_background_task(
+                hass, return_log.async_finish(tv_id, results[tv_id]), f"frame_art_return_log_{tv_id}"
+            )
         done.set()
         if returning.get(tv_id) is done:
             returning.pop(tv_id)
@@ -125,7 +136,9 @@ async def _async_switch_to_art_mode(
                 # the second packet of the two-packet sequence and can put the
                 # TV into a broken state for 2+ minutes.
                 _LOGGER.info(f"{tv_name} screen off, network up — waking into art mode...")
-                ok = await wake_into_art_mode(tv_ip, client)
+                return_log = data.get("return_log")
+                note = partial(return_log.note, tv_id) if return_log else lambda what: None
+                ok = await wake_into_art_mode(tv_ip, client, note)
                 if ok:
                     _LOGGER.info(f"{tv_name} in art mode after wake sequence")
                     log_activity(hass, entry.entry_id, tv_id, "screen_on", "Art Mode")

@@ -191,7 +191,52 @@ def set_token_directory(path: Path) -> None:
     _LOGGER.info("Token directory set to: %s", TOKEN_DIR)
 
 
-class _FrameArtClient(SamsungTVAsyncArt):
+class _TokenOffLoop:
+    """Keeps token file I/O off the event loop (HA flags blocking open() calls).
+
+    samsungframetv reads the token file with plain open() on every connection.  Here
+    load_token() reads it in an executor beforehand and it is then served from memory.
+    """
+
+    _cached_token: Optional[str] = None
+    _token_loaded = False
+    _token_write: Optional[asyncio.Future] = None
+
+    async def load_token(self) -> None:
+        """Read the token file in an executor so _get_token() needn't touch disk."""
+        loop = asyncio.get_running_loop()
+        self._cached_token = await loop.run_in_executor(None, super()._get_token)
+        self._token_loaded = True
+
+    def _get_token(self) -> Optional[str]:
+        if self._token_loaded:
+            return self._cached_token
+        return super()._get_token()
+
+    def _set_token(self, token: str) -> None:
+        self._cached_token = token
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            super()._set_token(token)
+            return
+        self._token_write = loop.run_in_executor(None, super()._set_token, token)
+
+
+class _Remote(_TokenOffLoop, SamsungTVWSAsyncRemote):
+    """Remote control channel.  Its token file is read before, and saved during, open()."""
+
+    async def open(self):
+        if not self.is_alive():
+            await self.load_token()
+        connection = await super().open()
+        if self._token_write is not None:  # _ensure_token()'s caller reads the file next
+            write, self._token_write = self._token_write, None
+            await write
+        return connection
+
+
+class _FrameArtClient(_TokenOffLoop, SamsungTVAsyncArt):
     """Art client that treats a missing answer to select/delete as a failure.
 
     samsungframetv sends select_image and delete_image_list as "no_reply" requests
@@ -259,33 +304,8 @@ class _FrameArtClient(SamsungTVAsyncArt):
                 self._closing_internally = False
         await self._connect_and_listen()
 
-    # -- keep file I/O off the event loop (HA flags blocking open() calls) --------
-    # samsungframetv reads the token file and image files with plain open().  We
-    # load the token in an executor before connecting (load_token) and serve it from
-    # memory, and read local images in an executor and upload the bytes.
-
-    _cached_token: Optional[str] = None
-    _token_loaded = False
-
-    async def load_token(self) -> None:
-        """Read the token file in an executor so _get_token() needn't touch disk."""
-        loop = asyncio.get_running_loop()
-        self._cached_token = await loop.run_in_executor(None, super()._get_token)
-        self._token_loaded = True
-
-    def _get_token(self) -> Optional[str]:
-        if self._token_loaded:
-            return self._cached_token
-        return super()._get_token()
-
-    def _set_token(self, token: str) -> None:
-        self._cached_token = token
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            super()._set_token(token)
-            return
-        loop.run_in_executor(None, super()._set_token, token)
+    # samsungframetv reads local images with plain open(): read them in an executor
+    # and upload the bytes.
 
     async def upload(self, file, *args, **kwargs):
         if isinstance(file, str) and "://" not in file:
@@ -312,7 +332,7 @@ async def _ensure_token(ip: str, timeout: Optional[float] = None) -> None:
         ip, token_path,
     )
     try:
-        remote = SamsungTVWSAsyncRemote(
+        remote = _Remote(
             host=ip,
             port=DEFAULT_PORT,
             timeout=timeout or DEFAULT_TIMEOUT,
@@ -1554,8 +1574,8 @@ def seconds_since_power_command(ip: str) -> Optional[float]:
     return None if sent is None else time.monotonic() - sent
 
 
-def _make_remote(ip: str) -> SamsungTVWSAsyncRemote:
-    return SamsungTVWSAsyncRemote(
+def _make_remote(ip: str) -> _Remote:
+    return _Remote(
         host=ip,
         port=DEFAULT_PORT,
         timeout=_POWER_COMMAND_TIMEOUT,
@@ -1605,7 +1625,9 @@ class _RemoteSession:
             _LOGGER.debug("Error closing remote session: %s", err)
 
 
-async def wake_into_art_mode(ip: str, client: "TVConnectionManager") -> bool:
+async def wake_into_art_mode(
+    ip: str, client: "TVConnectionManager", note: Callable[[str], None] = lambda what: None
+) -> bool:
     """Wake a Frame TV from standby into art mode, even if it wakes in TV/HDMI mode.
 
     After a CEC power-off (the Apple TV turns off and drags the Frame with it) the TV
@@ -1620,17 +1642,19 @@ async def wake_into_art_mode(ip: str, client: "TVConnectionManager") -> bool:
     The Apple TV usually wakes too and may take the screen back, more than once, so this
     keeps watching and asks again at once until art mode has lasted _HOLD seconds.
 
+    note is called with "press", "art", "lost" and "settled" as they happen.
+
     Returns True once art mode has lasted that long with the screen on, else False.
     """
     session = _RemoteSession(ip)
     try:
-        return await _wake_into_art_mode(ip, client, session)
+        return await _wake_into_art_mode(ip, client, session, note)
     finally:
         await session.close()
 
 
 async def _wake_into_art_mode(
-    ip: str, client: "TVConnectionManager", session: _RemoteSession
+    ip: str, client: "TVConnectionManager", session: _RemoteSession, note: Callable[[str], None]
 ) -> bool:
     _STANDBY_READ_TIMEOUT = 2.5  # seconds for the standby mode read (diagnostic)
     _REQUEST_TIMEOUT = 0.2       # seconds between requests.  Keep it short: when the TV takes
@@ -1686,6 +1710,7 @@ async def _wake_into_art_mode(
         _LOGGER.warning("wake_into_art_mode: KEY_POWER failed for %s: %s", ip, err)
         return False
     click = _now()
+    note("press")
     _LOGGER.info(
         "wake_into_art_mode: KEY_POWER sent to %s (art mode in standby: %s)", ip, standby_mode
     )
@@ -1719,6 +1744,7 @@ async def _wake_into_art_mode(
                 last_read = _now()
 
         if is_on is False and on_since is not None:
+            note("lost")
             _LOGGER.info(
                 "wake_into_art_mode: %s left art mode after %.1fs (+%.1fs), asking again",
                 ip, _now() - on_since, _now() - click,
@@ -1733,11 +1759,13 @@ async def _wake_into_art_mode(
             pass
         elif on_since is None:
             on_since, had_art = _now(), True
+            note("art")
             _LOGGER.info(
                 "wake_into_art_mode: %s reports art mode (+%.1fs, request %d)",
                 ip, on_since - click, requests,
             )
         elif screen_on and _now() - on_since >= _HOLD:
+            note("settled")
             _LOGGER.info(
                 "wake_into_art_mode: %s settled in art mode (+%.1fs)", ip, _now() - click
             )
@@ -1757,6 +1785,7 @@ async def _wake_into_art_mode(
             except Exception as err:  # pylint: disable=broad-except
                 _LOGGER.warning("wake_into_art_mode: KEY_POWER failed for %s: %s", ip, err)
                 return False
+            note("press")
             presses += 1
             on_since, was_on, off_reads, not_on_since = None, False, 0, _now()
         if is_on:
@@ -1814,7 +1843,7 @@ async def tv_off(ip: str) -> None:
             await asyncio.sleep(_POWER_RETRY_DELAY)
 
         try:
-            remote = SamsungTVWSAsyncRemote(
+            remote = _Remote(
                 host=ip,
                 port=DEFAULT_PORT,
                 timeout=_POWER_COMMAND_TIMEOUT,
@@ -1856,7 +1885,7 @@ async def toggle_tv_orientation(ip: str, is_2024: bool = False) -> None:
     key = "KEY_HOME" if is_2024 else "KEY_MUTI_VIEW"
     token_path = _token_path(ip)
 
-    remote = SamsungTVWSAsyncRemote(
+    remote = _Remote(
         host=ip,
         port=DEFAULT_PORT,
         timeout=_POWER_COMMAND_TIMEOUT,

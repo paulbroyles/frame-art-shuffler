@@ -38,7 +38,7 @@ _STANDBY_SETTLE = 20       # seconds
 _ART_SEEN_AFTER = 60       # seconds on screen before a picture counts as seen
 
 
-def _append(path: Path, line: str) -> None:
+def append_line(path: Path, line: str) -> None:
     """Blocking; run in an executor."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
@@ -163,6 +163,6 @@ class ScreenOffRecorder:
         line = json.dumps(entry, ensure_ascii=False)
         _LOGGER.debug("Screen off: %s", line)
         try:
-            await self._hass.async_add_executor_job(_append, self._path, line)
+            await self._hass.async_add_executor_job(append_line, self._path, line)
         except OSError as err:
             _LOGGER.warning("Could not write the screen-off log: %s", err)

@@ -529,6 +529,36 @@ class TestFrameArtClientFileIO:
         with patch("builtins.open", side_effect=AssertionError("disk read on loop")):
             assert client._get_token() is None
 
+    def test_remote_reads_and_saves_the_token_off_the_loop(self, tmp_path):
+        import threading
+
+        from custom_components.frame_art_shuffler import frame_tv
+        from custom_components.frame_art_shuffler.samsungframetv.async_connection import (
+            SamsungTVWSAsyncConnection,
+        )
+
+        tok = tmp_path / "tv.token"
+        tok.write_text("12345678")
+        with patch.object(frame_tv, "_token_path", return_value=tok):
+            remote = frame_tv._make_remote("192.0.2.1")
+        seen, main, real_open = [], threading.current_thread(), open
+
+        def _open(file, *args, **kwargs):
+            if str(file) == str(tok):
+                assert threading.current_thread() is not main, "token file touched on the loop"
+            return real_open(file, *args, **kwargs)
+
+        async def _library_open(self):
+            seen.append(self._get_token())
+            self._set_token("87654321")
+            return "conn"
+
+        with patch.object(SamsungTVWSAsyncConnection, "open", _library_open), \
+             patch("builtins.open", _open):
+            assert asyncio.run(remote.open()) == "conn"
+        assert seen == ["12345678"]
+        assert tok.read_text() == "87654321"  # already saved when open() returns
+
     def test_upload_path_sends_bytes_with_suffix_type(self, tmp_path):
         from custom_components.frame_art_shuffler.samsungframetv.async_art import SamsungTVAsyncArt
 

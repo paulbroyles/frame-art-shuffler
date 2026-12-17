@@ -45,9 +45,9 @@ Each one is marked with a `vendored` comment in the source. Re-apply them after 
   connection (`is_listening()`).
 - **No file I/O on the event loop.** Upstream reads the token file (on every
   connection) and image files (in `upload`) with plain `open()`, which HA 2026.12 flags.
-  `_FrameArtClient.load_token()` reads the token in an executor before each connect,
-  and `_get_token()` / `_set_token()` serve and save it without touching disk on the loop.
-  `upload()` reads a local path in an executor and passes the bytes on, with `file_type`
+  `_TokenOffLoop` (used by `_FrameArtClient` and by `_Remote`, the remote channel) reads the
+  token in an executor before each connect, and serves and saves it without touching disk
+  on the loop. Use `_Remote`, not the library's class. `_FrameArtClient.upload()` reads a local path in an executor and passes the bytes on, with `file_type`
   taken from the suffix.
 - `_SamsungTVAsyncArtNoInit` is gone: 4.x no longer calls the blocking `get_token()` from
   the constructor.

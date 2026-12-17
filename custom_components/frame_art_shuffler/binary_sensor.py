@@ -117,6 +117,10 @@ async def async_setup_entry(
             except Exception as err:
                 _LOGGER.debug(f"Failed to check screen status for {tv_name}: {err}")
 
+            if return_log := data.get("return_log"):
+                seen = {True: "on", False: "off"}.get(tv_status_cache[tv_id].get("screen_on"), "unknown")
+                return_log.note(tv_id, f"poll: {seen}")
+
             # Record what the TV was showing when the screen went off.
             # Skipped during a return to art mode: it needs the connection to itself.
             recorder = data.get("screen_off_recorder")

@@ -195,6 +195,12 @@ startup animation appears sends the TV to art mode before it wakes the Apple TV.
 here 1.7-1.9 s after the first press it did nothing, three times out of three (December
 2026), and waiting for it delayed the `set_artmode` that did work by 10 s.
 
+**The flash.** In some returns (4 of 12 on 2026-12-17) the Apple TV takes the screen 5.7–7.6 s
+after our press, for 2–3 s. Art comes up equally fast in both kinds, so asking sooner doesn't
+help, and Home Assistant hears that the Apple TV is awake too late to react. The trigger is
+unknown. Each return is recorded in `/config/frame_art/logs/art_returns.log` for comparison;
+the fields are described in `return_log.py`.
+
 **Putting the Apple TV back to sleep.** Waking the TV wakes the Apple TV every time, and when
 art mode wins it stays awake behind the art, so the next press of power on its remote puts
 it to sleep instead of showing it. After a return that followed a standby announcement the

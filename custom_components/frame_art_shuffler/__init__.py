@@ -115,6 +115,7 @@ if _HA_AVAILABLE:
     from .activity import log_activity
     from .art_mode_return import async_return_to_art_mode
     from .background_shuffle import BackgroundShuffle
+    from .return_log import ReturnLog
     from .screen_off_log import ScreenOffRecorder
     from .shuffle import async_guarded_upload, async_shuffle_tv
 
@@ -957,6 +958,7 @@ if _HA_AVAILABLE:
         # Before the platforms: the screen poll in binary_sensor uses it.
         screen_off_recorder = ScreenOffRecorder(hass)
         hass.data[DOMAIN][entry.entry_id]["screen_off_recorder"] = screen_off_recorder
+        return_log = hass.data[DOMAIN][entry.entry_id]["return_log"] = ReturnLog(hass)
         background_shuffle = BackgroundShuffle(hass, entry, screen_off_recorder)
         await background_shuffle.async_load()
         hass.data[DOMAIN][entry.entry_id]["background_shuffle"] = background_shuffle
@@ -1029,6 +1031,7 @@ if _HA_AVAILABLE:
             def _make_callback(tid: str, c) -> Any:
                 async def _on_art_event(event: Any, response: Any) -> None:
                     screen_off_recorder.note_event(tid, response)
+                    return_log.note_event(tid, response)
                     await _check_external_artwork_change(tid, c)
                 return _on_art_event
             client.set_artwork_change_callback(_make_callback(tv_id, client))
