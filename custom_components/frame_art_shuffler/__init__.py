@@ -117,6 +117,7 @@ if _HA_AVAILABLE:
     from .background_shuffle import BackgroundShuffle
     from .return_log import ReturnLog
     from .screen_off_log import ScreenOffRecorder
+    from .staged_images import StagedImages
     from .shuffle import async_guarded_upload, async_shuffle_tv
 
     PLATFORMS = [Platform.NUMBER, Platform.BUTTON, Platform.SENSOR, Platform.SWITCH, Platform.BINARY_SENSOR]
@@ -909,6 +910,9 @@ if _HA_AVAILABLE:
             client._on_stale_onset = _make_stale_onset_cb()
             art_clients[tv_id] = client
 
+        staged_images = StagedImages(hass)
+        await staged_images.async_load(entry.data.get("tvs", {}))
+
         hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
             "coordinator": coordinator,
             "metadata_path": metadata_path,
@@ -924,7 +928,7 @@ if _HA_AVAILABLE:
             "auto_brightness_next_times": {},
             "motion_off_times": {},
             "shuffle_cache": {},
-            "staged_images": {},
+            "staged_images": staged_images,
             "upload_in_progress": set(),
             "auto_shuffle_next_times": {},
             "tv_model_years": {},

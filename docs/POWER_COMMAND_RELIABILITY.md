@@ -147,6 +147,9 @@ packet is ignored until the TV has really fallen asleep.
   a screen-off shuffle is normally a fast-path select of an image staged while the TV
   was awake. If staging fails while the screen stays on, the poll retries it with
   backoff (60 s, doubling to 15 min) until something is staged.
+  What is staged is also saved to disk (`staged_images.py`), because the image stays on
+  the TV through a Home Assistant restart. Before that, a screen-off soon after a restart
+  was skipped (twice on 2026-12-17).
 - **A visible wake re-checks that the file still exists.** The connectivity check can
   stall for over a minute against a TV that is falling asleep (vendored samsungtvws
   3.0.5 waited for `ms.channel.connect`/`ms.channel.ready` with no timeout; fixed by the
