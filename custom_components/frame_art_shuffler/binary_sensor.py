@@ -115,8 +115,8 @@ async def async_setup_entry(
             except Exception as err:
                 _LOGGER.debug(f"Failed to check screen status for {tv_name}: {err}")
 
-            # Record what the TV was showing when the screen went off (observes only).
-            # Skipped while the Art Mode button works: it needs the connection to itself.
+            # Record what the TV was showing when the screen went off.
+            # Skipped during a return to art mode: it needs the connection to itself.
             recorder = data.get("screen_off_recorder")
             if recorder and tv_id not in data.get("art_mode_return", {}):
                 now_on = tv_status_cache[tv_id].get("screen_on")

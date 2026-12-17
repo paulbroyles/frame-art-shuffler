@@ -113,6 +113,7 @@ if _HA_AVAILABLE:
     from .mood_cache import MoodCache
     from .dashboard import async_generate_dashboard
     from .activity import log_activity
+    from .art_mode_return import async_return_to_art_mode
     from .screen_off_log import ScreenOffRecorder
     from .shuffle import async_guarded_upload, async_shuffle_tv
 
@@ -1031,7 +1032,16 @@ if _HA_AVAILABLE:
             def _make_standby_callback(tid: str, c) -> Any:
                 async def _on_standby(event: Any, response: Any) -> None:
                     name = (get_tv_config(entry, tid) or {}).get("name", tid)
-                    await screen_off_recorder.async_standby_event(tid, name, c)
+
+                    def _return_to_art() -> None:
+                        _LOGGER.info("%s went off while showing TV; returning to art mode", name)
+                        entry.async_create_background_task(
+                            hass,
+                            async_return_to_art_mode(hass, entry, tid, going_to_standby=True),
+                            f"frame_art_return_to_art_{tid}",
+                        )
+
+                    await screen_off_recorder.async_standby_event(tid, name, c, _return_to_art)
                 return _on_standby
             client.set_standby_callback(_make_standby_callback(tv_id, client))
 

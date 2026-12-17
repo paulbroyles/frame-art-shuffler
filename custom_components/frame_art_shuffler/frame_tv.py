@@ -483,7 +483,7 @@ class TVConnectionManager:
 
         # 3. Drop the stale WebSocket, then wake back into art mode.
         # wake_into_art_mode() handles CEC interference: if the TV comes up in TV/HDMI
-        # mode instead of art mode, it sends a second KEY_POWER during the boot spinner.
+        # mode instead of art mode, it keeps asking for art mode until the TV takes it.
         await self.async_close()
         ok = await wake_into_art_mode(ip, self)
         if not ok:
@@ -1513,12 +1513,11 @@ async def _remote_click(ip: str, key: str) -> None:
 
 
 class _RemoteSession:
-    """A remote channel held open so that several clicks can be sent without delay.
+    """A remote channel opened ahead of time, so a key goes out the moment it is needed.
 
     _remote_click() opens a connection (~1.5 s) and the library then sleeps 1 s after
-    the key.  That is too slow for the second click in wake_into_art_mode(), which has
-    to land while the TV is still starting up.  Here the connection is opened once,
-    before the first click, and click() returns as soon as the key is sent.
+    the key.  wake_into_art_mode() races CEC from the moment its key lands, so it opens
+    the connection first, and click() returns as soon as the key is sent.
     """
 
     def __init__(self, ip: str) -> None:
@@ -1531,7 +1530,6 @@ class _RemoteSession:
     async def click(self, key: str) -> None:
         if key == "KEY_POWER":
             _note_power_command(self._ip)
-        # Reconnects by itself if the TV dropped the connection while waking.
         await self._remote.send_commands([SendRemoteKey.click(key)], key_press_delay=0)
 
     async def close(self) -> None:
@@ -1542,24 +1540,18 @@ class _RemoteSession:
 
 
 async def wake_into_art_mode(ip: str, client: "TVConnectionManager") -> bool:
-    """Wake a Frame TV from standby into art mode, defeating CEC interference.
+    """Wake a Frame TV from standby into art mode, even if it wakes in TV/HDMI mode.
 
-    Samsung Frame TVs will sometimes wake in TV/HDMI mode after a CEC power-off
-    (e.g. Apple TV powers off and drags the Frame TV with it).  From TV mode,
-    set_artmode("on") is silently ignored, so we need a state-aware sequence:
+    After a CEC power-off (the Apple TV turns off and drags the Frame with it) the TV
+    wakes in TV mode, which turns the Apple TV back on.  So: one KEY_POWER to wake it,
+    then ask for art mode over and over until the TV takes it.  It ignores the request
+    while it is in standby or still starting, and unlike KEY_POWER the request is not a
+    toggle, so repeating it cannot turn art mode off again.
 
-    1. Open the remote channel and note the mode the TV reports in standby (logged only)
-    2. Send KEY_POWER (first click: standby → waking, spinner appears)
-    3. Poll the art channel every 300ms — must get a response before CEC fires (~2-3s)
-       - Art mode confirmed → done ✓
-       - TV/HDMI mode detected → send second KEY_POWER during the spinner
-    4. After second click: allow 2s settle, then confirm art mode
+    A second KEY_POWER during startup, which works by hand with the remote, had no effect
+    in any of the three logged attempts.  See docs/POWER_COMMAND_RELIABILITY.md.
 
-    CEC from Apple TV (and similar) fires within 2-3 seconds of the TV waking, so the
-    second click must land before that.  Both clicks therefore share one open
-    connection, and every log line gives the time since click 1.
-
-    Returns True if art mode is confirmed, False if it could not be achieved.
+    Returns True once art mode has held for a moment with the screen on, else False.
     """
     session = _RemoteSession(ip)
     try:
@@ -1571,99 +1563,75 @@ async def wake_into_art_mode(ip: str, client: "TVConnectionManager") -> bool:
 async def _wake_into_art_mode(
     ip: str, client: "TVConnectionManager", session: _RemoteSession
 ) -> bool:
-    _STANDBY_READ_TIMEOUT = 2.5 # seconds for the standby mode read (diagnostic)
-    _INITIAL_SETTLE = 1.5       # click 1 to first probe; earlier answers may predate the wake
-    _POLL_INTERVAL = 0.3        # must beat CEC at ~2-3s — keep tight
-    _PROBE_TIMEOUT = 2.0        # a request lost while the TV starts must not eat the window
-    _FIRST_PHASE_TIMEOUT = 5.0  # seconds to detect mode after click 1
-    _POST_CLICK2_SETTLE = 2.0   # seconds for TV to settle after click 2
-    _SECOND_PHASE_TIMEOUT = 8.0 # seconds to confirm art mode after click 2
+    _STANDBY_READ_TIMEOUT = 2.5  # seconds for the standby mode read (diagnostic)
+    _REQUEST_TIMEOUT = 0.5       # seconds to wait for the TV to report art mode
+    _STEP_TIMEOUT = 2.5          # seconds for one round, reconnecting included
+    _RETRY_INTERVAL = 0.2        # seconds between rounds
+    _HOLD = 1.5                  # seconds art mode must last; the Apple TV can still take over
+    _MAX_WAIT = 18.0             # seconds after the click before giving up
 
     def _now() -> float:
         return asyncio.get_event_loop().time()
 
-    async def _read_mode(timeout: float):
+    async def _standby_mode():
         async def _read():
             await client.ensure_connected(timeout=2)
             return await client.art.get_artmode()
-        return await asyncio.wait_for(_read(), timeout)
-
-    async def _standby_mode():
         try:
-            return await _read_mode(_STANDBY_READ_TIMEOUT)
+            return await asyncio.wait_for(_read(), _STANDBY_READ_TIMEOUT)
         except Exception as err:  # pylint: disable=broad-except
             return f"unknown ({type(err).__name__})"
 
-    # Connect everything before the first click: once the TV starts waking, the clock
-    # is running.  First KEY_POWER: from standby → waking.
+    async def _art_mode_on(ask: bool) -> bool:
+        await client.ensure_connected(timeout=2)
+        if ask:
+            return await client.art.set_artmode(_ART_MODE_ON, timeout=_REQUEST_TIMEOUT)
+        return await client.art.get_artmode() == _ART_MODE_ON
+
+    # Connect everything before the click: once the TV starts waking, the clock is running.
     try:
         standby_mode, _ = await asyncio.gather(_standby_mode(), session.open())
         await session.click("KEY_POWER")
     except Exception as err:  # pylint: disable=broad-except
-        _LOGGER.warning("wake_into_art_mode: click 1 failed for %s: %s", ip, err)
+        _LOGGER.warning("wake_into_art_mode: KEY_POWER failed for %s: %s", ip, err)
         return False
-    click1 = _now()
+    click = _now()
     _LOGGER.info(
-        "wake_into_art_mode: KEY_POWER (click 1) sent to %s (art mode in standby: %s)",
-        ip, standby_mode,
+        "wake_into_art_mode: KEY_POWER sent to %s (art mode in standby: %s)", ip, standby_mode
     )
 
-    await asyncio.sleep(_INITIAL_SETTLE)
-
-    # Phase 1: detect mode before CEC has a chance to fire.
-    art_mode_status = None
-    deadline = _now() + _FIRST_PHASE_TIMEOUT
-    while _now() < deadline:
+    requests = 0
+    on_since = None
+    while _now() - click < _MAX_WAIT:
+        ask = on_since is None
+        requests += ask
         try:
-            art_mode_status = await _read_mode(_PROBE_TIMEOUT)
-            break  # got a definitive answer
+            is_on = await asyncio.wait_for(_art_mode_on(ask), _STEP_TIMEOUT)
         except Exception:  # pylint: disable=broad-except
-            await asyncio.sleep(_POLL_INTERVAL)
-
-    if art_mode_status == _ART_MODE_ON:
-        _LOGGER.info(
-            "wake_into_art_mode: %s in art mode after click 1 (clean wake, +%.1fs)",
-            ip, _now() - click1,
-        )
-        return True
-
-    if art_mode_status is None:
-        _LOGGER.warning(
-            "wake_into_art_mode: art channel unreachable within %.0fs for %s",
-            _FIRST_PHASE_TIMEOUT, ip,
-        )
-        return False
-
-    # TV/HDMI mode — send second KEY_POWER during the spinner to redirect to art mode.
-    _LOGGER.info(
-        "wake_into_art_mode: %s woke in TV/HDMI mode (status=%s, +%.1fs) — sending click 2",
-        ip, art_mode_status, _now() - click1,
-    )
-    try:
-        await session.click("KEY_POWER")
-        _LOGGER.info("wake_into_art_mode: click 2 sent to %s (+%.1fs)", ip, _now() - click1)
-    except Exception as err:  # pylint: disable=broad-except
-        _LOGGER.warning("wake_into_art_mode: click 2 failed for %s: %s", ip, err)
-        return False
-
-    # Phase 2: confirm art mode after the CEC-defeating click.
-    await asyncio.sleep(_POST_CLICK2_SETTLE)
-    deadline = _now() + _SECOND_PHASE_TIMEOUT
-    while _now() < deadline:
-        try:
-            if await _read_mode(_PROBE_TIMEOUT) == _ART_MODE_ON:
+            is_on = False  # usual while the TV starts up
+        if not is_on:
+            if on_since is not None:
                 _LOGGER.info(
-                    "wake_into_art_mode: %s in art mode after click 2 (+%.1fs)",
-                    ip, _now() - click1,
+                    "wake_into_art_mode: %s left art mode again (+%.1fs), asking again",
+                    ip, _now() - click,
                 )
-                return True
-        except Exception:  # pylint: disable=broad-except
-            pass
-        await asyncio.sleep(_POLL_INTERVAL)
+            on_since = None
+        elif on_since is None:
+            on_since = _now()
+            _LOGGER.info(
+                "wake_into_art_mode: %s reports art mode (+%.1fs, request %d)",
+                ip, on_since - click, requests,
+            )
+        elif _now() - on_since >= _HOLD and await is_screen_on(ip, timeout=1):
+            _LOGGER.info(
+                "wake_into_art_mode: %s in art mode, screen on (+%.1fs)", ip, _now() - click
+            )
+            return True
+        await asyncio.sleep(_RETRY_INTERVAL)
 
     _LOGGER.warning(
-        "wake_into_art_mode: art mode not confirmed after click 2 for %s (+%.1fs)",
-        ip, _now() - click1,
+        "wake_into_art_mode: art mode not confirmed for %s (+%.1fs, %d requests)",
+        ip, _now() - click, requests,
     )
     return False
 
@@ -1673,7 +1641,7 @@ async def tv_screen_on(ip: str, client: Optional["TVConnectionManager"] = None) 
 
     Uses wake_into_art_mode() which handles CEC interference from Apple TV and
     other devices.  If client is None, only the first KEY_POWER click is sent
-    (legacy behaviour — no CEC-defeating second click).
+    (legacy behaviour — nothing then asks for art mode).
 
     Returns True if art mode was confirmed, False otherwise.
     Previously this function sent a single KEY_POWER click; callers that were

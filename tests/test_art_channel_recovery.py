@@ -9,7 +9,7 @@ Covers:
    - Scheduled origin + screen off → recovers
    - Scheduled origin + screen on + pending age > 3h + overnight window → recovers
    - Scheduled origin + screen on + pending age > 3h + outside overnight → still defers
-4. wake_into_art_mode: clean wake, CEC-defeat second click, unreachable art channel
+4. wake_into_art_mode: clean wake, TV-mode wake, Apple TV taking over, unreachable art channel
 """
 
 import asyncio
@@ -392,18 +392,16 @@ class TestWakeIntoArtMode:
 
     MOD = "custom_components.frame_art_shuffler.frame_tv"
 
-    def _wake(self, modes, *, click_errors=(), open_error=None):
+    def _wake(self, tv, *, open_error=None, screen=lambda t: True):
         """Run the sequence on a fake clock.
 
-        modes: get_artmode results in order, the first being the read in standby.
+        tv(t, asked) gives the mode t seconds after the key ("on"/"off"), or raises.
         Returns (result, [(time, event), ...]).
         """
         from custom_components.frame_art_shuffler import frame_tv
 
         clock = [0.0]
         events = []
-        modes = list(modes)
-        errors = list(click_errors)
 
         class _Session:
             def __init__(self, ip):
@@ -412,12 +410,8 @@ class TestWakeIntoArtMode:
             async def open(self):
                 if open_error:
                     raise open_error
-                events.append((clock[0], "open"))
 
             async def click(self, key):
-                err = errors.pop(0) if errors else None
-                if err:
-                    raise err
                 events.append((clock[0], key))
 
             async def close(self):
@@ -427,62 +421,85 @@ class TestWakeIntoArtMode:
             clock[0] += secs
 
         async def _get_artmode():
-            val = modes.pop(0) if modes else "on"
-            if isinstance(val, Exception):
-                raise val
-            return val
+            return tv(clock[0], False)
+
+        async def _set_artmode(mode, timeout):
+            assert mode == "on"
+            events.append((clock[0], "ask"))
+            clock[0] += 0.1
+            return tv(clock[0], True) == "on"
+
+        async def _screen(ip, timeout=None):
+            return screen(clock[0])
 
         client = MagicMock()
         client.ensure_connected = AsyncMock()
         client.art.get_artmode = _get_artmode
+        client.art.set_artmode = _set_artmode
         loop = MagicMock()
         loop.time = lambda: clock[0]
 
         async def _run():
             with patch(f"{self.MOD}._RemoteSession", _Session), \
+                 patch(f"{self.MOD}.is_screen_on", _screen), \
                  patch(f"{self.MOD}.asyncio.sleep", new=_sleep), \
                  patch(f"{self.MOD}.asyncio.get_event_loop", return_value=loop):
                 return await frame_tv.wake_into_art_mode("192.168.1.50", client)
 
-        return asyncio.run(_run()), events
-
-    def test_clean_wake_single_click(self):
-        result, events = self._wake(["on", "on"])
-        assert result is True
-        assert [e for _, e in events] == ["open", "KEY_POWER", "close"]
-
-    def test_standby_mode_does_not_decide_the_outcome(self):
-        """The read in standby is only logged: the TV can still wake in TV mode."""
-        result, events = self._wake(["on", "off", "on"])
-        assert result is True
-        assert [e for _, e in events].count("KEY_POWER") == 2
-
-    def test_second_click_reuses_the_connection_and_beats_cec(self):
-        result, events = self._wake(["off", "off", "on"])
-        assert result is True
-        assert [e for _, e in events] == ["open", "KEY_POWER", "KEY_POWER", "close"]
-        clicks = [t for t, e in events if e == "KEY_POWER"]
-        assert clicks[1] - clicks[0] < 2.0
-
-    def test_second_click_fails_returns_false(self):
-        result, events = self._wake(["off", "off"], click_errors=[None, OSError("refused")])
-        assert result is False
+        result = asyncio.run(_run())
+        assert [e for _, e in events].count("KEY_POWER") == (0 if open_error else 1)
         assert events[-1][1] == "close"
+        return result, events
 
-    def test_art_channel_unreachable_returns_false(self):
-        result, events = self._wake([Exception("timeout")] * 40)
-        assert result is False
-        # Never click again without knowing the mode: it could toggle art mode off.
-        assert [e for _, e in events].count("KEY_POWER") == 1
-
-    def test_unreadable_standby_mode_does_not_stop_the_wake(self):
-        result, _ = self._wake([Exception("stale"), "on"])
+    def test_clean_wake_stops_asking(self):
+        result, events = self._wake(lambda t, asked: "on")
         assert result is True
+        assert [e for _, e in events].count("ask") == 1
+
+    def test_keeps_asking_until_the_tv_is_awake_enough(self):
+        """It ignores the request at first, then takes it: one KEY_POWER is enough."""
+        state = {"mode": "off"}
+
+        def _tv(t, asked):
+            if asked and t >= 4:
+                state["mode"] = "on"
+            return state["mode"]
+
+        result, events = self._wake(_tv)
+        assert result is True
+        asks = [t for t, e in events if e == "ask"]
+        assert asks[0] < 0.5 and 4 <= asks[-1] + 0.1 < 5
+
+    def test_asks_again_when_the_apple_tv_takes_over(self):
+        state = {"mode": "off", "taken": False}
+
+        def _tv(t, asked):
+            if t >= 3 and not state["taken"]:
+                state.update(mode="off", taken=True)
+            elif asked and t >= 2:
+                state["mode"] = "on"
+            return state["mode"]
+
+        result, events = self._wake(_tv)
+        assert result is True
+        assert any(t > 3 for t, e in events if e == "ask")
+
+    def test_not_done_until_the_screen_is_on(self):
+        result, events = self._wake(lambda t, asked: "on", screen=lambda t: t >= 6)
+        assert result is True
+        assert events[-1][0] >= 6
+
+    def test_unreachable_art_channel_returns_false(self):
+        def _tv(t, asked):
+            raise TimeoutError
+
+        result, events = self._wake(_tv)
+        assert result is False
+        assert events[-1][0] < 25
 
     def test_remote_connection_fails_returns_false(self):
-        result, events = self._wake(["off"], open_error=OSError("refused"))
+        result, _ = self._wake(lambda t, asked: "off", open_error=OSError("refused"))
         assert result is False
-        assert "KEY_POWER" not in [e for _, e in events]
 
     def test_session_click_skips_the_library_key_delay(self):
         from custom_components.frame_art_shuffler.frame_tv import _RemoteSession
@@ -506,7 +523,7 @@ class TestShuffleHeldDuringArtModeReturn:
     """A silent shuffle at screen-off waits for the Art Mode button to finish."""
 
     def _shuffle(self, *, screen_state=False, screen_on=False, press_after=None):
-        from custom_components.frame_art_shuffler import shuffle
+        from custom_components.frame_art_shuffler import art_mode_return, shuffle
         from custom_components.frame_art_shuffler.button import FrameArtArtModeButton
 
         entry = _make_entry()
@@ -515,7 +532,7 @@ class TestShuffleHeldDuringArtModeReturn:
         data["tv_status_cache"] = {"tv1": {"screen_on": screen_state}}
         order = []
 
-        async def _switch(_self):
+        async def _switch(*args):
             order.append("art mode start")
             await asyncio.sleep(0.1)
             order.append("art mode done")
@@ -537,7 +554,7 @@ class TestShuffleHeldDuringArtModeReturn:
                 jobs.append(_press())
             await asyncio.gather(*jobs)
 
-        with patch.object(FrameArtArtModeButton, "_async_switch_to_art_mode", _switch), \
+        with patch.object(art_mode_return, "_async_switch_to_art_mode", _switch), \
              patch.object(shuffle, "_async_shuffle_tv_inner", _inner), \
              patch.object(shuffle, "_ART_MODE_RETURN_GRACE", 0.05):
             asyncio.run(_run())

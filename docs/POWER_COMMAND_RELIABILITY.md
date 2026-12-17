@@ -164,22 +164,27 @@ Functions like `set_art_on_tv_deleteothers()`, `set_tv_brightness()`, and `is_tv
 ## Returning to Art Mode After an Apple TV (CEC) Power-Off
 
 When the Apple TV turns off, CEC turns this model fully off instead of putting it in
-art mode, as its own remote would. `set_artmode` is ignored in that state, and waking
-the TV can make the Apple TV turn on again and take over the screen.
+art mode, as its own remote would. Waking the TV then turns the Apple TV on again, and it
+takes over the screen.
 
-`wake_into_art_mode()` handles it: `KEY_POWER` wakes the TV, the art channel reports
-which mode it woke in, and if that is TV mode a second `KEY_POWER` during the startup
-spinner sends it to art mode. The second press has about 2-3 s before the Apple TV
-reacts, so:
+**Detecting it.** The TV also turns its own screen off when the room is empty, and must be
+left off then. The rule (`screen_off_log.py`): return to art mode only if the TV was
+showing something other than art when it announced standby (`go_to_standby`), and we did
+not send the power key. The announcement comes up to about 9 s before the 10 s screen poll
+notices. Every screen-off is logged in `/config/frame_art/logs/screen_off.log`. If the last
+known mode is out of date (stale art channel), a return can be missed; an automation that
+presses the Art Mode button is a useful backup. Only one attempt per TV runs at a time
+(`art_mode_return.py`).
 
-- Both presses share one remote connection, opened before the first. Opening one takes
-  about 1.5 s, and the library normally sleeps 1 s after each key.
-- A silent shuffle that starts at the same screen-off waits until the Art Mode button
-  finishes (`async_wait_for_art_mode_return`). The new picture therefore appears a moment
-  after art mode does.
-- Log lines give the time since the first press. If the Apple TV still wins, compare the
-  `click 2 sent (+N s)` line. The `art mode in standby` value is logged to find out whether
-  it predicts the mode the TV wakes in; if it does, the second press could be sent sooner.
+**Getting back.** `wake_into_art_mode()` sends one `KEY_POWER`, then
+`set_artmode` about every half second until the TV takes it and art mode holds with
+the screen on. The TV ignores the request in standby and while it starts.
 
-What triggers it lives in Home Assistant, not here: an automation that presses the Art
-Mode button when the screen goes off soon after the Apple TV goes idle.
+**What did not work: a second `KEY_POWER`.** By hand, pressing power again the instant the
+startup animation appears sends the TV to art mode before it wakes the Apple TV. Sent from
+here 1.7-1.9 s after the first press it did nothing, three times out of three (December
+2026), and waiting for it delayed the `set_artmode` that did work by 10 s.
+
+A silent shuffle that starts at the same screen-off waits until the return is finished
+(`async_wait_for_art_mode_return`). `wake_into_art_mode` log lines give the time since the
+key press: `reports art mode (+N s, request M)` is when the TV accepted it.

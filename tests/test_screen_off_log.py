@@ -1,4 +1,4 @@
-"""Tests for the screen-off recorder (observes only)."""
+"""Tests for the screen-off rule and its log."""
 
 import asyncio
 import json
@@ -35,13 +35,18 @@ def _event(**data):
 
 
 def _standby(recorder, client):
-    asyncio.run(recorder.async_standby_event("tv1", "Kitchen", client))
+    """Announce standby; returns whether a return to art mode was asked for."""
+    returns = []
+    asyncio.run(
+        recorder.async_standby_event("tv1", "Kitchen", client, lambda: returns.append(1))
+    )
+    return bool(returns)
 
 
 def test_empty_room_while_showing_art_is_left_alone(tmp_path):
     recorder, client = _setup(tmp_path, mode_after="on")
     recorder.note_mode("tv1", True)
-    _standby(recorder, client)
+    assert _standby(recorder, client) is False
     (line,) = _lines(tmp_path)
     assert (line["showing"], line["would_return"], line["mode_after"]) == ("art", False, "on")
 
@@ -49,7 +54,7 @@ def test_empty_room_while_showing_art_is_left_alone(tmp_path):
 def test_off_while_showing_tv_would_return(tmp_path):
     recorder, client = _setup(tmp_path)
     recorder.note_event("tv1", _event(event="art_mode_changed", status="off"))
-    _standby(recorder, client)
+    assert _standby(recorder, client) is True
     (line,) = _lines(tmp_path)
     assert (line["showing"], line["would_return"]) == ("tv", True)
 
@@ -70,7 +75,7 @@ def test_turned_off_by_us_would_not_return(tmp_path):
     recorder, client = _setup(tmp_path)
     recorder.note_mode("tv1", False)
     frame_tv._note_power_command(IP)
-    _standby(recorder, client)
+    assert _standby(recorder, client) is False
     (line,) = _lines(tmp_path)
     assert line["by_us"] is True and line["would_return"] is False
 
@@ -99,7 +104,7 @@ def test_late_screen_on_reading_does_not_replace_what_was_showing(tmp_path):
 def test_unknown_mode_never_returns(tmp_path):
     recorder, client = _setup(tmp_path)
     client.art.get_artmode.side_effect = TimeoutError()
-    _standby(recorder, client)
+    assert _standby(recorder, client) is False
     (line,) = _lines(tmp_path)
     assert line["showing"] is None and line["would_return"] is False
     assert line["mode_after"] == "unknown (TimeoutError)"

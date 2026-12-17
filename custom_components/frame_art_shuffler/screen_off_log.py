@@ -1,10 +1,9 @@
-"""Record what the TV was showing each time its screen goes off.  Observes only.
+"""Decide whether a screen-off should be followed by a return to art mode, and log it.
 
 The Frame turns its own screen off when the room is empty, and the Apple TV turns it
 off over CEC.  Only the second should be followed by a return to art mode.  The
-proposed rule is "the screen went off while the TV was showing something other than
-art, and we did not turn it off".  This log is for checking that rule against real
-use before anything acts on it.  Nothing here sends the TV a command.
+rule is "the screen went off while the TV was showing something other than art, and we
+did not turn it off".  When the mode is unknown the TV is left alone.
 
 Each line of /config/frame_art/logs/screen_off.log is one JSON object:
 
@@ -14,7 +13,7 @@ Each line of /config/frame_art/logs/screen_off.log is one JSON object:
 - showing_age: seconds since that was last confirmed
 - mode_after: art mode status right after the announcement (standby_event only)
 - by_us: we sent a power command just before
-- would_return: what the proposed rule would have done
+- would_return: the rule says to return to art mode (acted on for standby_event only)
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -81,10 +81,14 @@ class ScreenOffRecorder:
             del self._in_standby[tv_id]
         self.note_mode(tv_id, await frame_tv.is_art_mode_enabled(client))
 
-    async def async_standby_event(self, tv_id: str, tv_name: str, client: Any) -> None:
-        """The TV announced that it is going to standby."""
+    async def async_standby_event(
+        self, tv_id: str, tv_name: str, client: Any, return_to_art: Callable[[], None]
+    ) -> None:
+        """The TV announced standby.  Calls return_to_art, which must not block, if it applies."""
         entry = self._entry(tv_id, tv_name, client.ip, "standby_event")
         self._in_standby[tv_id] = time.monotonic()
+        if entry["would_return"]:
+            return_to_art()
         try:
             entry["mode_after"] = await asyncio.wait_for(
                 client.art.get_artmode(), _MODE_AFTER_TIMEOUT
