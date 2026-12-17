@@ -505,6 +505,33 @@ class TestSharedConnection:
 
         asyncio.run(_run())
 
+    def test_a_pause_begun_on_an_old_connection_does_not_block_a_new_one(self):
+        """The TV fell asleep, was woken, and the old connection's last request timed out late."""
+        import time
+        from custom_components.frame_art_shuffler.frame_tv import TVConnectionManager
+
+        async def _run():
+            opened = []
+            mgr = TVConnectionManager("192.0.2.1")
+            mgr._art = art = self._client(opened)
+            await art.start_listening()
+            mgr._last_art_ok = asyncio.get_event_loop().time()   # within the probe-skip window
+            art._art_cooldown = 60
+            art._art_unavailable_until = time.monotonic() + 60
+            probes = []
+
+            async def _probe():
+                probes.append(art.art_service_available)
+                return "on"
+
+            art.get_artmode = _probe
+            await mgr.ensure_connected()
+            assert probes == [True]
+            assert len(opened) == 1
+            await art.close()
+
+        asyncio.run(_run())
+
 
 class TestFrameArtClientFileIO:
     """Token and image reads happen in an executor, not on the event loop."""

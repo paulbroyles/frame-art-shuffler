@@ -142,12 +142,28 @@ packet is ignored until the TV has really fallen asleep.
   instead of skipping, so the right image is ready even if the TV is next turned on
   by hand rather than by motion. The cost is a lit screen (until the Frame's own
   ~5 min no-motion timeout) with nobody there.
-- **Staging (pre-upload) only runs while the screen is on**, and the screen-on
+- **Staging (pre-upload) runs while the screen is on**, and the screen-on
   transition in the status poll stages the next image if nothing usable is staged. So
   a screen-off shuffle is normally a fast-path select of an image staged while the TV
-  was awake. If staging fails while the screen stays on, the poll retries it with
+  was awake.
+- **And once more as the screen goes off** (`sleep_upload.py`, 2026-12-17). The TV stays
+  reachable for 20–25 s after its screen goes off. A screen-off shuffle that uses the staged
+  image starts the next upload at once; one that finds nothing staged tries an upload and
+  shows that. One attempt, never a wake packet; on failure the connection is dropped and
+  staging waits for the next screen-on. Measured on the old code (12–14 Dec): of uploads that
+  began within 4 s of the poll seeing the screen off, 8 of 11 succeeded; begun after 8 s,
+  4 of 46. So two things make it start early: the TV's standby announcement starts a fast
+  screen check (every 0.5 s, `async_poll_until_off`), and the image after the staged one is
+  chosen in advance (`_async_choose_next`), so the add-on has it downloaded. Every attempt is
+  logged in `/config/frame_art/logs/sleep_uploads.log`.
+- If staging fails while the screen stays on, the poll retries it with
   backoff (60 s, doubling to 15 min) until something is staged.
-  What is staged is also saved to disk (`staged_images.py`), because the image stays on
+- **When the tagset changes, both slots are refilled at once, waking the TV if need be.**
+  The staged image and the choice after it are dropped. The tagset services already wake
+  the TV and shuffle when its screen isn't on, and the screen-on staging follows; a
+  calendar override ending now does the same. When the add-on's web-source settings
+  change, it fetches its waiting image again.
+- What is staged is also saved to disk (`staged_images.py`), because the image stays on
   the TV through a Home Assistant restart. Before that, a screen-off soon after a restart
   was skipped (twice on 2026-12-17).
 - **A visible wake re-checks that the file still exists.** The connectivity check can

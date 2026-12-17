@@ -79,6 +79,8 @@ async def _async_return(
             if return_log:
                 viewing = recorder.ended_viewing(tv_id, _SCREEN_OFF_MAX_WAIT) if recorder else None
                 return_log.start(tv_id, tv_name, viewing)
+        if client := data.get("art_clients", {}).get(tv_id):
+            await client.stop_sleep_upload()
         if going_to_standby and not await _async_screen_went_off(tv_ip):
             _LOGGER.info("%s announced standby but its screen stayed on; leaving it", tv_name)
             return False

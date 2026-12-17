@@ -98,3 +98,12 @@ TV sleeps.
 
 Fixed in `close()` (vendored), `_FrameArtClient` and `ensure_connected()`; see
 `docs/VENDORING.md`. The screen poll also runs only one orientation check at a time.
+
+A second one, found the same day with the same fake TV: a TV that falls asleep and is woken
+within a minute. A request sent on the old connection times out after a new connection has
+opened. That starts the library's pause on art requests (30 s, doubling to 4 min), and the
+new connection never clears it, because `ensure_connected()` skips its check for 60 s after
+the last success. Every request then fails at once with "art service is not answering,
+retry in Ns" while the TV is answering fine. The library closes its connection when it
+starts a pause, so a pause while connected must come from an earlier connection:
+`ensure_connected()` now clears it and checks the connection.

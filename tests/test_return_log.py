@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -142,7 +142,7 @@ def test_only_a_return_after_standby_is_recorded(tmp_path):
         await art_mode_return.async_return_to_art_mode(hass, entry, "tv1", going_to_standby=True)
         await asyncio.gather(*tasks)
 
-    hass.data["frame_art_shuffler"]["entry1"]["art_clients"] = {"tv1": MagicMock()}
+    hass.data["frame_art_shuffler"]["entry1"]["art_clients"] = {"tv1": MagicMock(stop_sleep_upload=AsyncMock())}
     with patch.object(art_mode_return, "check_rest_state", _rest), \
          patch.object(art_mode_return, "wake_into_art_mode", _wake), \
          patch.object(art_mode_return, "log_activity"):

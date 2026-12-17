@@ -91,6 +91,11 @@ class ScreenOffRecorder:
             return None
         return length
 
+    def seconds_since_off(self, tv_id: str) -> float | None:
+        """Seconds since the screen last went off, or None if that has not been seen."""
+        when, _ = self._ended.get(tv_id, (None, None))
+        return None if when is None else time.monotonic() - when
+
     def _enter_standby(self, tv_id: str) -> None:
         now = time.monotonic()
         if tv_id not in self._in_standby:  # the second signal of a screen-off knows less

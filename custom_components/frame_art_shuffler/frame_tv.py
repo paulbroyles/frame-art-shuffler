@@ -375,6 +375,7 @@ class TVConnectionManager:
         self._lock = asyncio.Lock()
         self._last_art_ok: float = 0  # monotonic timestamp of last successful art op
         self._stale_since: Optional[float] = None  # monotonic timestamp when stale channel first detected
+        self._sleep_upload: Optional[asyncio.Task] = None  # see upload_before_sleep()
         self._on_stale_onset: Optional[callable] = None  # called once when staleness is first detected
 
     def __repr__(self) -> str:
@@ -424,7 +425,15 @@ class TVConnectionManager:
         # pre-upload just finished) — the connection is known-good.
         if self._art.is_alive():
             now = asyncio.get_event_loop().time()
-            if now - self._last_art_ok < self._PROBE_SKIP_WINDOW:
+            # The library closes its connection when it pauses art requests, so a pause
+            # while connected was begun by a request on an earlier connection, one that
+            # timed out after this one opened (a TV falling asleep and soon woken).  It
+            # would fail every request on this one for up to 4 min: check it instead.
+            paused_by_old = not self._art.art_service_available
+            if paused_by_old:
+                _LOGGER.debug("Art requests paused for %s by an earlier connection; checking this one", self)
+                self._art.reset_art_service()
+            elif now - self._last_art_ok < self._PROBE_SKIP_WINDOW:
                 _LOGGER.debug("Art probe skipped for %s (last ok %.1fs ago)", self, now - self._last_art_ok)
                 return
             probed = self._art.connection
@@ -478,6 +487,13 @@ class TVConnectionManager:
         """
         self._art.set_callback("art_mode_changed", callback)
         self._art.set_callback("wakeup", callback)
+
+    async def stop_sleep_upload(self) -> None:
+        """Stop an upload_before_sleep() in progress: something else needs the connection."""
+        if self._sleep_upload is not None:
+            _LOGGER.info("Stopping the upload to %s: the connection is needed", self)
+            self._sleep_upload.cancel()
+            await asyncio.wait({self._sleep_upload}, timeout=3)
 
     def set_standby_callback(self, callback) -> None:
         """Register an async callback for the TV announcing that it is going to standby.
@@ -1088,6 +1104,7 @@ async def upload_to_tv_only(
     mac_address: Optional[str] = None,
     matte: Optional[str] = None,
     debug: bool = False,
+    attempts: int = _UPLOAD_RETRIES,
 ) -> str:
     """Upload art to the Frame TV without selecting or displaying it.
 
@@ -1096,8 +1113,8 @@ async def upload_to_tv_only(
     images, and does NOT apply photo filters (filter is applied at select time).
 
     Never wakes the TV: if it is in deep sleep this raises FrameArtDeepSleepError,
-    because any Wake-on-LAN packet lights the screen.  Callers stage only while the
-    screen is on (see shuffle._async_pre_upload_next).
+    because any Wake-on-LAN packet lights the screen.  With the screen off, use
+    upload_before_sleep() instead.
 
     Returns the content_id of the uploaded image.
     Raises FrameArtConnectionError if the TV cannot be reached.
@@ -1136,9 +1153,9 @@ async def upload_to_tv_only(
     desired_matte = matte
     upload_matte = _MATTE_PLACEHOLDER if desired_matte and desired_matte != "none" else "none"
 
-    for attempt in range(_UPLOAD_RETRIES):
+    for attempt in range(attempts):
         if attempt:
-            _LOGGER.info("upload_to_tv_only: retry %s/%s", attempt + 1, _UPLOAD_RETRIES)
+            _LOGGER.info("upload_to_tv_only: retry %s/%s", attempt + 1, attempts)
             await asyncio.sleep(_UPLOAD_RETRY_DELAY)
         try:
             await client.ensure_connected()
@@ -1167,21 +1184,53 @@ async def upload_to_tv_only(
                 )
         except Exception as err:
             last_error = err
-            if attempt < _UPLOAD_RETRIES - 1:
+            if attempt < attempts - 1:
                 _LOGGER.warning("upload_to_tv_only: attempt %s failed: %s", attempt + 1, err)
             else:
                 raise FrameArtUploadError(
-                    f"Upload failed after {_UPLOAD_RETRIES} attempts: {last_error}"
+                    f"Upload failed after {attempts} attempts: {last_error}"
                 ) from err
 
     if not content_id:
         raise FrameArtUploadError(
-            f"Upload failed after {_UPLOAD_RETRIES} attempts: {last_error}"
+            f"Upload failed after {attempts} attempts: {last_error}"
         )
 
     elapsed = asyncio.get_event_loop().time() - _op_start
     _LOGGER.info("upload_to_tv_only: completed in %.1fs for %s", elapsed, ip)
     return content_id
+
+
+async def upload_before_sleep(
+    client: TVConnectionManager, artpath: str, time_left: float, **kwargs: Any
+) -> str:
+    """upload_to_tv_only() while the TV is falling asleep: one attempt, within time_left seconds.
+
+    After a failure the connection is dropped.  The TV may have fallen asleep in the middle,
+    and the next use should start with a new connection rather than have to find that out.
+    Stopped by stop_sleep_upload(), whose caller gets the connection as it is.
+    """
+    task = asyncio.create_task(upload_to_tv_only(client, artpath, attempts=1, **kwargs))
+    client._sleep_upload = task
+    stopped = False
+    try:
+        done, _ = await asyncio.wait({task}, timeout=time_left)
+        if not done:
+            raise FrameArtUploadError(f"TV {client.ip} did not take the image before falling asleep")
+        if task.cancelled():
+            stopped = True
+            raise FrameArtUploadError("Stopped: the connection was needed")
+        return task.result()
+    except BaseException:
+        if not stopped:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=3)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.async_close(), 5)
+        raise
+    finally:
+        client._sleep_upload = None
 
 
 async def select_and_cleanup(

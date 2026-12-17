@@ -35,6 +35,7 @@ from .const import (
     CONF_MOOD_SENSOR,
     DOMAIN,
 )
+from .sleep_upload import begin as begin_sleep_upload
 from .frame_tv import (
     FrameArtError,
     select_and_cleanup,
@@ -692,9 +693,10 @@ async def _async_pre_upload_next(
     is staged (see async_stage_on_screen_on).  Stores the result in
     entry_data["staged_images"][tv_id] for use by the next shuffle.
 
-    Staging only happens while the screen is on.  A shuffle that runs at screen-off
-    (the Shuffle button, pressed by an automation as the screen turns off) defers its
-    staging to the next screen-on instead of racing the TV into deep sleep.
+    Staging happens while the screen is on.  After a shuffle that runs at screen-off (the
+    Shuffle button, pressed by an automation as the screen turns off) there is one try at
+    beating the TV into deep sleep (sleep_upload.py); failing that, it waits for the next
+    screen-on.
     """
     tv_config = get_tv_config(entry, tv_id)
     if not tv_config:
@@ -708,7 +710,10 @@ async def _async_pre_upload_next(
         _LOGGER.debug("pre-upload: skipping for %s — upload already in progress", tv_name)
         return
 
+    sleep_upload = None
     if not _screen_known_on(entry_data, tv_id):
+        sleep_upload = begin_sleep_upload(entry_data, tv_id, tv_name)
+    if not sleep_upload and not _screen_known_on(entry_data, tv_id):
         _LOGGER.debug("pre-upload: deferred for %s until the screen is on", tv_name)
         return
 
@@ -719,10 +724,98 @@ async def _async_pre_upload_next(
         _LOGGER.debug("pre-upload: skipping for %s — a pre-upload is already running", tv_name)
         return
     running.add(tv_id)
+    if sleep_upload:
+        entry_data.setdefault("sleep_uploads", {})[tv_id] = sleep_upload
     try:
         await _async_pre_upload_next_inner(hass, entry, tv_id, entry_data, tv_config)
     finally:
         running.discard(tv_id)
+        if sleep_upload:
+            entry_data["sleep_uploads"].pop(tv_id, None)
+    staged = tv_id in entry_data.get("staged_images", {})
+    if sleep_upload:
+        await sleep_upload.async_log(hass, staged)
+        if not staged and _screen_known_on(entry_data, tv_id):
+            # Somebody came back meanwhile, and the staging due then was held off by this.
+            await _async_pre_upload_next(hass, entry, tv_id, entry_data)
+            return
+    if staged:
+        hass.async_create_background_task(
+            _async_choose_next(hass, entry, tv_id, entry_data, tv_config),
+            f"choose-next-{tv_id}",
+        )
+
+
+async def _async_choose_next(
+    hass: HomeAssistant,
+    entry: Any,
+    tv_id: str,
+    entry_data: dict[str, Any],
+    tv_config: dict[str, Any],
+) -> None:
+    """Choose the image after the staged one, and have the add-on download it if need be.
+
+    The next pre-upload then starts sending at once, which is what lets one at screen-off
+    beat the TV falling asleep (see sleep_upload.py).
+    """
+    tv_name = tv_config.get("name", tv_id)
+    staged = entry_data.get("staged_images", {}).get(tv_id) or {}
+    try:
+        chosen = await _async_select_next(
+            hass, entry, tv_id, entry_data, tv_config, staged.get("filename")
+        )
+    except Exception as err:  # pylint: disable=broad-except
+        _LOGGER.debug("pre-upload: could not choose ahead for %s: %s", tv_name, err)
+        return
+    image = chosen["image"]
+    if not image:
+        return
+    entry_data.setdefault("next_choice", {})[tv_id] = chosen
+    if image.get("_web_sources") and (image.get("_virtual_tag_id") or chosen["moods"]):
+        device = get_tv_device(hass, entry.entry_id, tv_id)
+        if device:
+            await _async_trigger_prefetch(
+                hass,
+                entry.data.get("frame_art_manager_url", "http://localhost:8099"),
+                device.id,
+                image.get("_virtual_tag_id"),
+                active_moods=chosen["moods"],
+            )
+
+
+async def _async_select_next(
+    hass: HomeAssistant,
+    entry: Any,
+    tv_id: str,
+    entry_data: dict[str, Any],
+    tv_config: dict[str, Any],
+    current_image: str | None,
+) -> dict[str, Any]:
+    """Select an image for staging, with what it was selected for."""
+    # Ensure loaded first: handles startup race where the manager add-on starts
+    # after HA and the initial TagsetCache fetch failed silently.
+    tagset_cache = entry_data.get("tagset_cache")
+    if tagset_cache:
+        await tagset_cache.async_ensure_loaded()
+    tagsets = (tagset_cache.get_all() or None) if tagset_cache else None
+    # Moods mirror _async_shuffle_tv_inner.
+    moods = _resolve_active_moods(hass, tv_config)
+    fingerprint = get_tagset_fingerprint(entry, tv_id, tagsets=tagsets)
+
+    ahead = entry_data.get("next_choice", {}).pop(tv_id, None)
+    if ahead and ahead["fingerprint"] == fingerprint and ahead["moods"] == moods:
+        return ahead
+
+    image, _count, tag, _fresh, _fallback = await _async_select_image(
+        hass,
+        entry.data.get("frame_art_manager_url", "http://localhost:8099"),
+        get_active_tagset_name(entry, tv_id, tagsets=tagsets),
+        current_image,
+        tv_config.get("name", tv_id),
+        None,  # No recency filtering for pre-upload
+        active_moods=moods,
+    )
+    return {"image": image, "tag": tag, "fingerprint": fingerprint, "moods": moods}
 
 
 # Staging retry while the screen stays on: first retry after this long, doubling
@@ -798,41 +891,16 @@ async def _async_pre_upload_next_inner(
 
     _LOGGER.debug("pre-upload: starting for %s", tv_name)
 
-    # Read tagsets from cache for fingerprint/tagset resolution.
-    # Ensure loaded first: handles startup race where the manager add-on starts
-    # after HA and the initial TagsetCache fetch failed silently.
-    tagset_cache = entry_data.get("tagset_cache")
-    if tagset_cache:
-        await tagset_cache.async_ensure_loaded()
-    tagsets = (tagset_cache.get_all() or None) if tagset_cache else None
-
-    # Compute current tagset fingerprint
-    fingerprint = get_tagset_fingerprint(entry, tv_id, tagsets=tagsets)
-    tagset_name = get_active_tagset_name(entry, tv_id, tagsets=tagsets)
-
     library_path = Path(entry.data.get("metadata_path", "")).parent / "library"
-
-    shuffle_cache = entry_data.setdefault("shuffle_cache", {})
-    runtime_state = shuffle_cache.get(tv_id, {})
-    current_image = runtime_state.get("current_image")
-
-    manager_url = entry.data.get("frame_art_manager_url", "http://localhost:8099")
-    # Resolve active moods for the pre-upload (mirrors _async_shuffle_tv_inner).
-    pre_upload_moods = _resolve_active_moods(hass, tv_config)
+    current_image = entry_data.setdefault("shuffle_cache", {}).get(tv_id, {}).get("current_image")
 
     try:
-        selected_image, _count, selected_tag, _fresh, _fallback = await _async_select_image(
-            hass,
-            manager_url,
-            tagset_name,
-            current_image,
-            tv_name,
-            None,  # No recency filtering for pre-upload
-            active_moods=pre_upload_moods,
-        )
+        chosen = await _async_select_next(hass, entry, tv_id, entry_data, tv_config, current_image)
     except Exception as err:
         _LOGGER.debug("pre-upload: image selection failed for %s: %s", tv_name, err)
         return
+    selected_image, selected_tag = chosen["image"], chosen["tag"]
+    fingerprint, pre_upload_moods = chosen["fingerprint"], chosen["moods"]
 
     if not selected_image:
         _LOGGER.debug("pre-upload: no eligible image for %s", tv_name)
@@ -884,12 +952,17 @@ async def _async_pre_upload_next_inner(
                 _LOGGER.debug("pre-upload: no art client for %s", tv_name)
                 return
 
-            content_id = await upload_to_tv_only(
-                client,
-                str(image_path),
-                mac_address=tv_mac,
-                matte=image_matte,
-            )
+            if sleep_upload := entry_data.get("sleep_uploads", {}).get(tv_id):
+                content_id = await sleep_upload.async_upload(
+                    client, str(image_path), tv_mac, image_matte
+                )
+            else:
+                content_id = await upload_to_tv_only(
+                    client,
+                    str(image_path),
+                    mac_address=tv_mac,
+                    matte=image_matte,
+                )
 
             staged_images[tv_id] = {
                 "content_id": content_id,
@@ -1021,6 +1094,7 @@ async def _async_shuffle_tv_inner(
     *,
     screen_on: bool = True,
     background: bool = False,
+    last_chance: bool = True,
 ) -> bool:
     """Inner implementation of shuffle - exceptions bubble up to caller."""
     if not tv_config:
@@ -1094,6 +1168,15 @@ async def _async_shuffle_tv_inner(
 
     if background:
         return False
+
+    # Nothing staged, and the screen went off just now: one quick try before giving up.
+    if not screen_on and last_chance and begin_sleep_upload(entry_data, tv_id, tv_name):
+        await _async_pre_upload_next(hass, entry, tv_id, entry_data)
+        if tv_id in staged_images:
+            return await _async_shuffle_tv_inner(
+                hass, entry, tv_id, tv_config, tv_name, reason, skip_if_screen_off, _notify,
+                recent_images, screen_on=screen_on, last_chance=False,
+            )
 
     # A silent shuffle with nothing staged would need a full fetch and upload. With the
     # screen off that races the TV into deep sleep and can only be won by waking it,

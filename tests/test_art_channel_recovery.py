@@ -50,7 +50,7 @@ def _make_hass(entry, tv_id="tv1", client=None):
             entry.entry_id: {
                 "upload_in_progress": set(),
                 "last_upload_cleared_at": None,
-                "art_clients": {tv_id: client or MagicMock()},
+                "art_clients": {tv_id: client or MagicMock(stop_sleep_upload=AsyncMock())},
                 "recovery_pending": {},
                 "art_channel_recovery": {},
                 "shuffle_cache": {},

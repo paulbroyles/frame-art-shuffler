@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from datetime import timedelta
 from typing import Any, Callable, Iterable
 
@@ -29,6 +31,9 @@ _LOGGER = logging.getLogger(__name__)
 TV_STATUS_POLL_INTERVAL = timedelta(seconds=10)
 # Timeout for status checks (short to avoid blocking)
 TV_STATUS_CHECK_TIMEOUT = 5
+# After the TV announces standby, check the screen this often, for this long
+_STANDBY_WATCH_INTERVAL = 0.5  # seconds
+_STANDBY_WATCH = 12            # seconds
 
 
 SCREEN_ON_DESCRIPTION = BinarySensorEntityDescription(
@@ -107,12 +112,12 @@ async def async_setup_entry(
 
             tv_name = tv_config.get("name", tv_id)
             
-            # Capture old value to detect changes
+            # Check screen status (read-only REST call).  Read the old value after it, so that
+            # of two polls at once (see async_poll_until_off) only one sees a change.
             old_screen_on = tv_status_cache[tv_id].get("screen_on")
-
-            # Check screen status (read-only REST call)
             try:
                 screen_on = await frame_tv.is_screen_on(ip, TV_STATUS_CHECK_TIMEOUT)
+                old_screen_on = tv_status_cache[tv_id].get("screen_on")
                 tv_status_cache[tv_id]["screen_on"] = screen_on
             except Exception as err:
                 _LOGGER.debug(f"Failed to check screen status for {tv_name}: {err}")
@@ -238,6 +243,21 @@ async def async_setup_entry(
                                     tagset_name=tagset_name,
                                 )
                                 _LOGGER.debug(f"Display log: Started session for {tv_name} (screen on detected by poll)")
+
+    async def async_poll_until_off(tv_id: str) -> None:
+        """The TV announced standby: notice the screen going off without waiting for the poll.
+
+        The TV falls asleep 20-25 s later, and a shuffle and an upload may have to fit in.
+        """
+        ip = (get_tv_config(entry, tv_id) or {}).get("ip")
+        deadline = time.monotonic() + _STANDBY_WATCH
+        while ip and time.monotonic() < deadline:
+            if not await frame_tv.is_screen_on(ip, TV_STATUS_CHECK_TIMEOUT):
+                await async_poll_tv_status(None)
+                return
+            await asyncio.sleep(_STANDBY_WATCH_INTERVAL)
+
+    data["async_poll_until_off"] = async_poll_until_off
 
     # Start polling
     cancel_poll = async_track_time_interval(

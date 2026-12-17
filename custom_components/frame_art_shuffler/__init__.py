@@ -410,40 +410,31 @@ if _HA_AVAILABLE:
         tv_id: str,
         new_tagset_name: str | None,
     ) -> None:
-        """Invalidate the web-source pre-fetch for a TV, then kick off a fresh one.
+        """Replace the image chosen to follow the staged one, and its download.
 
-        Called after a tagset assignment change so the pre-fetched image
-        (which was optimised for the old tagset's virtual tag) is replaced
-        as quickly as possible.
+        Called after a tagset assignment change.  The add-on's pre-fetch was chosen for the
+        old tagset; drop it, then choose again and have it downloaded at once.
+        new_tagset_name is unused: the TV's config already has the new one.
         """
-        from .shuffle import _async_trigger_prefetch  # noqa: E402 - late import
-        from .shuffle import _async_select_image       # noqa: E402
+        from .shuffle import _async_choose_next  # noqa: E402 - late import
         from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: E402
 
         mgr_url: str = entry.data.get("frame_art_manager_url", "http://localhost:8099")
         device = get_tv_device(hass, entry.entry_id, tv_id)
         if not device:
             return
-        device_id = device.id
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        entry_data.get("next_choice", {}).pop(tv_id, None)
         session = async_get_clientsession(hass)
 
         # Invalidate the stored pre-fetch.
         try:
             async with asyncio.timeout(5):
-                await session.delete(f"{mgr_url}/api/web-sources/prefetch/{device_id}")
+                await session.delete(f"{mgr_url}/api/web-sources/prefetch/{device.id}")
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.debug("Could not delete pre-fetch for %s (non-fatal): %s", tv_id, err)
 
-        # Ask the add-on to pick the next image using the new tagset's virtual tag.
-        try:
-            tv_name = entry.data.get("tvs", {}).get(tv_id, {}).get("name", tv_id)
-            selected, _, _, _, _ = await _async_select_image(
-                hass, mgr_url, new_tagset_name, None, tv_name, recent_images=None
-            )
-            if selected and selected.get("_web_sources") and (vtid := selected.get("_virtual_tag_id")):
-                await _async_trigger_prefetch(hass, mgr_url, device_id, vtid)
-        except Exception as err:  # pylint: disable=broad-except
-            _LOGGER.debug("Could not start pre-fetch for %s after tagset change (non-fatal): %s", tv_id, err)
+        await _async_choose_next(hass, entry, tv_id, entry_data, get_tv_config(entry, tv_id) or {})
 
     def _parse_calendar_event_description(description: str | None) -> dict:
         """Parse structured flags from a Frame Art calendar event description.
@@ -638,6 +629,14 @@ if _HA_AVAILABLE:
                         "calendar_event_ended",
                         f"Calendar event: override '{tagset_name}' ended, reverted to selected tagset",
                     )
+                    # What was shown and staged was chosen for the event: replace it now,
+                    # waking the TV if need be.
+                    if not _tv_is_displaying(hass, entry, tv_id):
+                        hass.data[DOMAIN][entry.entry_id].setdefault("pending_reshuffles", set()).add(tv_id)
+                        hass.async_create_task(
+                            async_shuffle_tv(hass, entry, tv_id, reason="calendar_event_end", recent_images=None),
+                            name=f"cal-end-shuffle-{tv_id}",
+                        )
                     # Mark TV as needing a reshuffle. Cleared by any successful
                     # shuffle; checked in turn_on_tv to retry if TV was in deep sleep.
                     hass.data[DOMAIN][entry.entry_id].setdefault("pending_reshuffles", set()).add(tv_id)
@@ -1052,6 +1051,11 @@ if _HA_AVAILABLE:
                             f"frame_art_return_to_art_{tid}",
                         )
 
+                    watch = hass.data[DOMAIN][entry.entry_id].get("async_poll_until_off")
+                    if watch:
+                        entry.async_create_background_task(
+                            hass, watch(tid), f"frame_art_watch_standby_{tid}"
+                        )
                     await screen_off_recorder.async_standby_event(tid, name, c, _return_to_art)
                 return _on_standby
             client.set_standby_callback(_make_standby_callback(tv_id, client))
@@ -1289,12 +1293,15 @@ if _HA_AVAILABLE:
                         f"Pre-upload skipped for {tv_name}: another upload is in progress"
                     )
                 try:
-                    content_id = await frame_tv.upload_to_tv_only(
-                        client,
-                        image_path,
-                        mac_address=mac,
-                        matte=matte,
-                    )
+                    if sleep_upload := data.get("sleep_uploads", {}).get(tv_id):
+                        content_id = await sleep_upload.async_upload(client, image_path, mac, matte)
+                    else:
+                        content_id = await frame_tv.upload_to_tv_only(
+                            client,
+                            image_path,
+                            mac_address=mac,
+                            matte=matte,
+                        )
                 except frame_tv.FrameArtError as err:
                     raise HomeAssistantError(str(err)) from err
 
@@ -1695,38 +1702,41 @@ if _HA_AVAILABLE:
         # whose fingerprint no longer matches and kick off a new pre-upload.
         from .shuffle import _async_pre_upload_next  # noqa: E402 - late import avoids circular
 
+        def _invalidate_staged(tid: str) -> None:
+            """Drop the staged image and the next choice if the TV's tagset changed, and refill.
+
+            Refilling waits for the screen if it is off.  The service that changed the tagset
+            wakes the TV to shuffle unless the screen is on, which brings that about.
+            """
+            from .config_entry import get_tagset_fingerprint  # noqa: E402
+
+            entry_data = hass.data[DOMAIN][entry.entry_id]
+            tagset_cache = entry_data.get("tagset_cache")
+            tagsets = (tagset_cache.get_all() or None) if tagset_cache else None
+            current_fp = get_tagset_fingerprint(entry, tid, tagsets=tagsets)
+            choice = entry_data.get("next_choice", {}).get(tid)
+            if choice and choice["fingerprint"] != current_fp:
+                del entry_data["next_choice"][tid]
+            staged = entry_data.get("staged_images", {})
+            if tid in staged and staged[tid].get("tagset_fingerprint") != current_fp:
+                _LOGGER.debug("Tagset changed: invalidating staged image for %s", tid)
+                del staged[tid]
+                hass.async_create_task(
+                    _async_pre_upload_next(hass, entry, tid, entry_data),
+                    f"pre-upload-restage-{tid}",
+                )
+
         @callback
         def _invalidate_staged_for_all_tvs(*_args: Any) -> None:
             """Global tagset changed — check all TVs."""
-            staged = hass.data[DOMAIN][entry.entry_id].get("staged_images", {})
-            entry_data = hass.data[DOMAIN][entry.entry_id]
-            for tid in list(staged.keys()):
-                from .config_entry import get_tagset_fingerprint  # noqa: E402
-                current_fp = get_tagset_fingerprint(entry, tid)
-                if staged[tid].get("tagset_fingerprint") != current_fp:
-                    _LOGGER.debug("Tagset changed: invalidating staged image for %s", tid)
-                    del staged[tid]
-                    hass.async_create_task(
-                        _async_pre_upload_next(hass, entry, tid, entry_data),
-                        f"pre-upload-restage-{tid}",
-                    )
+            for tid in list_tv_configs(entry):
+                _invalidate_staged(tid)
 
         def _make_tv_invalidator(tid: str) -> Callable[..., None]:
             """Per-TV tagset changed — check specific TV."""
             @callback
             def _invalidate(*_args: Any) -> None:
-                staged = hass.data[DOMAIN][entry.entry_id].get("staged_images", {})
-                entry_data = hass.data[DOMAIN][entry.entry_id]
-                if tid in staged:
-                    from .config_entry import get_tagset_fingerprint  # noqa: E402
-                    current_fp = get_tagset_fingerprint(entry, tid)
-                    if staged[tid].get("tagset_fingerprint") != current_fp:
-                        _LOGGER.debug("Tagset changed: invalidating staged image for %s", tid)
-                        del staged[tid]
-                        hass.async_create_task(
-                            _async_pre_upload_next(hass, entry, tid, entry_data),
-                            f"pre-upload-restage-{tid}",
-                        )
+                _invalidate_staged(tid)
             return _invalidate
 
         # Listen for global tagset definition changes (upsert/delete)
