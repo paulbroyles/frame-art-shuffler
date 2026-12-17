@@ -458,6 +458,7 @@ async def _async_fast_path_shuffle(
     screen_on: bool = True,
     reason: str = "manual",
     recent_images: set[str] | None = None,
+    background: bool = False,
 ) -> bool:
     """Execute a fast-path shuffle using a pre-uploaded staged image.
 
@@ -487,6 +488,7 @@ async def _async_fast_path_shuffle(
                 screen_on=screen_on,
                 mac_address=tv_mac,
                 photo_filter=photo_filter,
+                background=background,
                 debug=False,
             )
         except Exception as err:
@@ -947,8 +949,13 @@ async def async_shuffle_tv(
     screen_on: bool = True,
     status_callback: StatusCallback | None = None,
     recent_images: set[str] | None = None,
+    background: bool = False,
 ) -> bool:
-    """Shuffle a TV's artwork selection, enforcing the upload guard."""
+    """Shuffle a TV's artwork selection, enforcing the upload guard.
+
+    background: the TV is showing something else.  Only a staged image is used, and it
+    is never shown (see background_shuffle.py).
+    """
     def _notify(status: str, message: str) -> None:
         if status_callback:
             status_callback(status, message)
@@ -958,13 +965,21 @@ async def async_shuffle_tv(
     tv_name = tv_config.get("name", tv_id) if tv_config else tv_id
 
     try:
-        if not screen_on:
-            await async_wait_for_art_mode_return(
-                hass.data.get(DOMAIN, {}).get(entry.entry_id, {}), tv_id, tv_name
-            )
+        if not screen_on and not background:
+            entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+            # Decide before waiting: once the return is done the art has been on screen.
+            screen_off = entry_data.get("tv_status_cache", {}).get(tv_id, {}).get("screen_on") is False
+            background_shuffle = entry_data.get("background_shuffle")
+            if screen_off and background_shuffle and background_shuffle.art_unseen(tv_id):
+                message = "Shuffle skipped: the art was already changed while the TV was in use"
+                _LOGGER.info("%s (%s)", message, tv_name)
+                log_activity(hass, entry.entry_id, tv_id, "shuffle_skipped", message)
+                _notify("skipped", message)
+                return False
+            await async_wait_for_art_mode_return(entry_data, tv_id, tv_name)
         return await _async_shuffle_tv_inner(
             hass, entry, tv_id, tv_config, tv_name, reason, skip_if_screen_off, _notify,
-            recent_images, screen_on=screen_on,
+            recent_images, screen_on=screen_on, background=background,
         )
     except Exception as err:  # pylint: disable=broad-except
         _LOGGER.error("Shuffle failed for %s: %s", tv_name, err)
@@ -1004,6 +1019,7 @@ async def _async_shuffle_tv_inner(
     recent_images: set[str] | None = None,
     *,
     screen_on: bool = True,
+    background: bool = False,
 ) -> bool:
     """Inner implementation of shuffle - exceptions bubble up to caller."""
     if not tv_config:
@@ -1052,7 +1068,7 @@ async def _async_shuffle_tv_inner(
             fast_ok = await _async_fast_path_shuffle(
                 hass, entry, tv_id, tv_name, staged, entry_data,
                 _notify, screen_on=screen_on, reason=reason,
-                recent_images=recent_images,
+                recent_images=recent_images, background=background,
             )
             if fast_ok:
                 # Clear staged image and kick off background pre-upload for N+2
@@ -1062,6 +1078,8 @@ async def _async_shuffle_tv_inner(
                     f"pre-upload-{tv_id}",
                 )
                 return True
+            elif background:
+                return False  # still staged, for the next ordinary shuffle
             else:
                 # Fast path failed (e.g. content_id gone) — fall through to full path
                 _LOGGER.info("Fast-path failed for %s, falling through to full path", tv_name)
@@ -1072,6 +1090,9 @@ async def _async_shuffle_tv_inner(
                 tv_name, staged.get("tagset_fingerprint"), current_fingerprint,
             )
             staged_images.pop(tv_id, None)
+
+    if background:
+        return False
 
     # A silent shuffle with nothing staged would need a full fetch and upload. With the
     # screen off that races the TV into deep sleep and can only be won by waking it,

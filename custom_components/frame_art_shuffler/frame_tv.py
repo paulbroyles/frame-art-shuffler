@@ -1118,6 +1118,7 @@ async def select_and_cleanup(
     keep_content_ids: Optional[set[str]] = None,
     blocking_cleanup: bool = False,
     pre_screen_on: Optional[bool] = None,
+    background: bool = False,
     debug: bool = False,
 ) -> bool:
     """Select a previously uploaded image and clean up old images from the TV.
@@ -1136,6 +1137,8 @@ async def select_and_cleanup(
     blocking_cleanup: when True, await the delete instead of backgrounding it.
     pre_screen_on: if the caller already checked screen state, pass it here
         to skip the redundant REST check.
+    background: the TV is showing something else, so never show the image, and fail
+        if the TV does not report it as selected.
 
     Returns True if the image was successfully selected.
     """
@@ -1183,7 +1186,7 @@ async def select_and_cleanup(
 
             # Determine show flag: if caller says screen_on, always show.
             # If screen_on=False, show only if the screen was already on before we started.
-            show = screen_on or pre_screen_on
+            show = (screen_on or pre_screen_on) and not background
 
             try:
                 await art.select_image(content_id, show=show)
@@ -1201,6 +1204,14 @@ async def select_and_cleanup(
                 )
                 if not verified:
                     _LOGGER.warning("select_and_cleanup: could not verify %s is displayed", content_id)
+            elif background:
+                if not await _poll_until(
+                    lambda: _verify_current_art(art, content_id, debug=debug),
+                    max_wait=_DISPLAY_VERIFY_MAX_WAIT,
+                    label="verify background selection",
+                ):
+                    _LOGGER.warning("select_and_cleanup: %s was not selected in TV mode", content_id)
+                    return False
             else:
                 _LOGGER.info("select_and_cleanup: %s selected silently (screen off)", content_id)
 

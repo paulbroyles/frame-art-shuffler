@@ -114,6 +114,7 @@ if _HA_AVAILABLE:
     from .dashboard import async_generate_dashboard
     from .activity import log_activity
     from .art_mode_return import async_return_to_art_mode
+    from .background_shuffle import BackgroundShuffle
     from .screen_off_log import ScreenOffRecorder
     from .shuffle import async_guarded_upload, async_shuffle_tv
 
@@ -956,6 +957,9 @@ if _HA_AVAILABLE:
         # Before the platforms: the screen poll in binary_sensor uses it.
         screen_off_recorder = ScreenOffRecorder(hass)
         hass.data[DOMAIN][entry.entry_id]["screen_off_recorder"] = screen_off_recorder
+        background_shuffle = BackgroundShuffle(hass, entry, screen_off_recorder)
+        await background_shuffle.async_load()
+        hass.data[DOMAIN][entry.entry_id]["background_shuffle"] = background_shuffle
 
         display_log = DisplayLogManager(hass, entry)
         await display_log.async_setup()

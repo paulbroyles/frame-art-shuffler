@@ -51,13 +51,36 @@ class ScreenOffRecorder:
         self._hass = hass
         self._path = Path(hass.config.path("frame_art/logs/screen_off.log"))
         self._showing: dict[str, tuple[str, float]] = {}
+        self._tv_since: dict[str, float] = {}    # tv_id -> start of the current viewing
+        self._art_seen: dict[str, float] = {}    # tv_id -> when art was last on screen
         self._in_standby: dict[str, float] = {}  # tv_id -> when it went
 
     def note_mode(self, tv_id: str, art_mode: bool | None) -> None:
         """Remember the mode.  Ignored in standby, where the TV's answer differs."""
         if art_mode is None or tv_id in self._in_standby:
             return
-        self._showing[tv_id] = ("art" if art_mode else "tv", time.monotonic())
+        now = time.monotonic()
+        self._showing[tv_id] = ("art" if art_mode else "tv", now)
+        if art_mode:
+            self._art_seen[tv_id] = now
+            self._tv_since.pop(tv_id, None)
+        else:
+            self._tv_since.setdefault(tv_id, now)
+
+    def showing_tv_since(self, tv_id: str, max_age: float) -> float | None:
+        """When the current viewing began, or None if not (or not recently) seen in TV mode."""
+        _, confirmed = self._showing.get(tv_id, (None, None))
+        if confirmed is None or time.monotonic() - confirmed > max_age:
+            return None
+        return self._tv_since.get(tv_id)
+
+    def art_seen_at(self, tv_id: str) -> float | None:
+        """When art was last known to be on the screen."""
+        return self._art_seen.get(tv_id)
+
+    def _enter_standby(self, tv_id: str) -> None:
+        self._in_standby[tv_id] = time.monotonic()
+        self._tv_since.pop(tv_id, None)
 
     def note_event(self, tv_id: str, response: Any) -> None:
         """Take the mode from an art_mode_changed event, or leave standby on wakeup."""
@@ -86,7 +109,7 @@ class ScreenOffRecorder:
     ) -> None:
         """The TV announced standby.  Calls return_to_art, which must not block, if it applies."""
         entry = self._entry(tv_id, tv_name, client.ip, "standby_event")
-        self._in_standby[tv_id] = time.monotonic()
+        self._enter_standby(tv_id)
         if entry["would_return"]:
             return_to_art()
         try:
@@ -100,7 +123,7 @@ class ScreenOffRecorder:
     async def async_screen_off_polled(self, tv_id: str, tv_name: str, ip: str) -> None:
         """The screen check found the screen off."""
         entry = self._entry(tv_id, tv_name, ip, "poll")
-        self._in_standby[tv_id] = time.monotonic()
+        self._enter_standby(tv_id)
         await self._async_write(entry)
 
     def _entry(self, tv_id: str, tv_name: str, ip: str, signal: str) -> dict[str, Any]:

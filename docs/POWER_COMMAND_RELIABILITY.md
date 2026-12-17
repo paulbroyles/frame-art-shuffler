@@ -185,6 +185,13 @@ startup animation appears sends the TV to art mode before it wakes the Apple TV.
 here 1.7-1.9 s after the first press it did nothing, three times out of three (December
 2026), and waiting for it delayed the `set_artmode` that did work by 10 s.
 
-A silent shuffle that starts at the same screen-off waits until the return is finished
+**New art on coming back.** After 2 minutes in TV mode the staged image is selected
+without being shown, once per viewing (`background_shuffle.py`), and the silent shuffle at
+the next screen-off is skipped because that picture has not been seen. It is unconfirmed
+that this TV can do that without leaving TV mode. If it jumps to art mode it is sent back
+and the feature turns itself off for that TV, recorded in
+`.storage/frame_art_shuffler_background_shuffle`.
+
+Otherwise a silent shuffle that starts at the same screen-off waits until the return is finished
 (`async_wait_for_art_mode_return`). `wake_into_art_mode` log lines give the time since the
 key press: `reports art mode (+N s, request M)` is when the TV accepted it.

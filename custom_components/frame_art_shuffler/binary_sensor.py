@@ -123,6 +123,8 @@ async def async_setup_entry(
                 mode_client = data.get("art_clients", {}).get(tv_id)
                 if now_on and mode_client:
                     await recorder.async_poll_mode(tv_id, mode_client)
+                    if background := data.get("background_shuffle"):
+                        background.check(tv_id, tv_name)
                 elif old_screen_on and now_on is False:
                     await recorder.async_screen_off_polled(tv_id, tv_name, ip)
 
