@@ -23,7 +23,7 @@ from .config_entry import get_active_tagset_name, get_tv_config
 from .const import DOMAIN, SIGNAL_ORIENTATION
 from . import frame_tv
 from .frame_tv import get_tv_orientation
-from .shuffle import async_stage_on_screen_on
+from .shuffle import async_reshuffle_if_pending, async_stage_on_screen_on
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -189,6 +189,11 @@ async def async_setup_entry(
                 transition = old_screen_on is not True
                 if transition:
                     _LOGGER.debug("Screen on detected by poll for %s", tv_name)
+                    if tv_id in data.get("pending_reshuffles", set()):
+                        hass.async_create_background_task(
+                            async_reshuffle_if_pending(hass, entry, tv_id),
+                            f"pending-reshuffle-{tv_id}",
+                        )
                 async_stage_on_screen_on(hass, entry, tv_id, transition=transition)
             
             if tv_id in tracked:

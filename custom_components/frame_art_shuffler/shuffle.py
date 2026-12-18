@@ -35,6 +35,7 @@ from .const import (
     CONF_MOOD_SENSOR,
     DOMAIN,
 )
+from .recheck import async_check_eligible, picture_for_check, web_picture
 from .sleep_upload import begin as begin_sleep_upload
 from .frame_tv import (
     FrameArtError,
@@ -404,6 +405,10 @@ async def _async_web_source_send(
             "last_shuffle_timestamp": now.isoformat(),
             "selected_tag": selected_tag,
             "web_source": True,
+            "picture": web_picture(
+                data.get("virtualTagId") or virtual_tag_id, selected_tag,
+                art_metadata, data.get("artworkMetadata"),
+            ),
         }
 
         signal = f"{DOMAIN}_shuffle_{entry.entry_id}_{tv_id}"
@@ -570,6 +575,7 @@ async def _async_fast_path_shuffle(
             "last_shuffle_timestamp": now.isoformat(),
             "selected_tag": staged.get("selected_tag"),
             "web_source": True,
+            "picture": picture_for_check(staged),
         }
 
         signal = f"{DOMAIN}_shuffle_{entry.entry_id}_{tv_id}"
@@ -625,6 +631,7 @@ async def _async_fast_path_shuffle(
             "matching_image_count": 0,
             "last_shuffle_timestamp": now.isoformat(),
             "selected_tag": selected_tag,
+            "picture": picture_for_check(staged),
         }
 
         activity_msg = f"Shuffled to {image_filename} (fast path)"
@@ -825,6 +832,32 @@ _STAGE_RETRY_START = 60   # seconds
 _STAGE_RETRY_MAX = 900    # seconds
 
 
+_PENDING_RESHUFFLE_DELAY = 5  # seconds: let a shuffle that woke the TV finish first
+
+
+async def async_reshuffle_if_pending(hass: HomeAssistant, entry: Any, tv_id: str) -> None:
+    """The screen came on, and a change meant for it while it was off never reached the TV.
+
+    For example the TV could not be reached when a tagset change or recheck.py tried to
+    replace the picture on it.  Replace it now: late, but as soon as possible.  A shuffle
+    that is itself waking the TV clears the flag first.
+    """
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    if tv_id not in entry_data.get("pending_reshuffles", set()):
+        return
+    await asyncio.sleep(_PENDING_RESHUFFLE_DELAY)
+    pending = entry_data.get("pending_reshuffles", set())
+    busy = tv_id in entry_data.get("upload_in_progress", set()) or tv_id in entry_data.get(
+        "pre_upload_running", set()
+    )
+    if tv_id not in pending or busy:
+        return
+    pending.discard(tv_id)
+    tv_name = (get_tv_config(entry, tv_id) or {}).get("name", tv_id)
+    _LOGGER.info("Screen on: shuffling %s for a change made while it was unreachable", tv_name)
+    await async_shuffle_tv(hass, entry, tv_id, reason="pending_reshuffle", recent_images=None)
+
+
 def async_stage_on_screen_on(
     hass: HomeAssistant, entry: Any, tv_id: str, *, transition: bool = True,
 ) -> None:
@@ -925,6 +958,7 @@ async def _async_pre_upload_next_inner(
             staged_images[tv_id] = {
                 "content_id": result["content_id"],
                 "tagset_fingerprint": fingerprint,
+                "moods": pre_upload_moods,
                 "source_type": "web_source",
                 "metadata": result.get("metadata", {}),
                 "artwork_metadata": result.get("artwork_metadata", {}),
@@ -967,6 +1001,7 @@ async def _async_pre_upload_next_inner(
             staged_images[tv_id] = {
                 "content_id": content_id,
                 "tagset_fingerprint": fingerprint,
+                "moods": pre_upload_moods,
                 "source_type": "local",
                 "image_data": selected_image,
                 "filename": image_filename,
@@ -1135,7 +1170,19 @@ async def _async_shuffle_tv_inner(
     staged = staged_images.get(tv_id)
     if staged:
         current_fingerprint = get_tagset_fingerprint(entry, tv_id, tagsets=tagsets)
-        if staged.get("tagset_fingerprint") == current_fingerprint:
+        if (
+            staged.get("tagset_fingerprint") != current_fingerprint
+            or staged.get("moods", []) != active_moods
+        ):
+            # Chosen under other rules: keep it if it still fits them (an edit that only
+            # widened the tagset, a mood that doesn't rule it out).
+            fits = await async_check_eligible(
+                hass, entry, tv_id, {"staged": picture_for_check(staged)}, active_moods
+            )
+            if fits and fits.get("staged") and staged_images.get(tv_id) is staged:
+                staged = {**staged, "tagset_fingerprint": current_fingerprint, "moods": active_moods}
+                staged_images[tv_id] = staged
+        if staged.get("tagset_fingerprint") == current_fingerprint and staged.get("moods", []) == active_moods:
             _LOGGER.info(
                 "Fast-path shuffle for %s: using staged content_id=%s",
                 tv_name, staged["content_id"],
@@ -1160,9 +1207,8 @@ async def _async_shuffle_tv_inner(
                 _LOGGER.info("Fast-path failed for %s, falling through to full path", tv_name)
                 staged_images.pop(tv_id, None)
         else:
-            _LOGGER.debug(
-                "Staged image for %s has stale fingerprint (staged=%s, current=%s)",
-                tv_name, staged.get("tagset_fingerprint"), current_fingerprint,
+            _LOGGER.info(
+                "Staged image for %s no longer fits the tagset or moods; not using it", tv_name,
             )
             staged_images.pop(tv_id, None)
 
@@ -1301,6 +1347,7 @@ async def _async_shuffle_tv_inner(
             "matching_image_count": matching_count,
             "last_shuffle_timestamp": timestamp,
             "selected_tag": selected_tag,
+            "picture": {"type": "library", "filename": image_filename, "selectedTag": selected_tag},
         }
 
         # Build activity message with recency and tag info

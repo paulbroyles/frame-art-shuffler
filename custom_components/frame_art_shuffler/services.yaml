@@ -284,3 +284,17 @@ set_recency_windows:
           max: 168
           unit_of_measurement: hours
           mode: slider
+
+recheck_pictures:
+  name: Recheck pictures
+  description: >-
+    Check the pictures chosen ahead on every TV (on a TV whose screen is off, staged, and
+    chosen next) against the current tagsets, moods and blacklist, and replace those that
+    no longer fit. The Frame Art Manager add-on calls this after such a change.
+  fields:
+    reason:
+      name: Reason
+      description: What changed, for the activity log.
+      required: false
+      selector:
+        text:

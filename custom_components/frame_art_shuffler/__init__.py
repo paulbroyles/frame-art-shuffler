@@ -1703,28 +1703,18 @@ if _HA_AVAILABLE:
         from .shuffle import _async_pre_upload_next  # noqa: E402 - late import avoids circular
 
         def _invalidate_staged(tid: str) -> None:
-            """Drop the staged image and the next choice if the TV's tagset changed, and refill.
+            """The TV's tagset changed: replace the staged picture and the choice after it
+            if they no longer fit (recheck.py).
 
-            Refilling waits for the screen if it is off.  The service that changed the tagset
-            wakes the TV to shuffle unless the screen is on, which brings that about.
+            The service that changed the tagset wakes the TV to shuffle unless the screen is
+            on, which deals with the picture on the TV.
             """
-            from .config_entry import get_tagset_fingerprint  # noqa: E402
+            from .recheck import async_recheck_pictures  # noqa: E402
 
-            entry_data = hass.data[DOMAIN][entry.entry_id]
-            tagset_cache = entry_data.get("tagset_cache")
-            tagsets = (tagset_cache.get_all() or None) if tagset_cache else None
-            current_fp = get_tagset_fingerprint(entry, tid, tagsets=tagsets)
-            choice = entry_data.get("next_choice", {}).get(tid)
-            if choice and choice["fingerprint"] != current_fp:
-                del entry_data["next_choice"][tid]
-            staged = entry_data.get("staged_images", {})
-            if tid in staged and staged[tid].get("tagset_fingerprint") != current_fp:
-                _LOGGER.debug("Tagset changed: invalidating staged image for %s", tid)
-                del staged[tid]
-                hass.async_create_task(
-                    _async_pre_upload_next(hass, entry, tid, entry_data),
-                    f"pre-upload-restage-{tid}",
-                )
+            hass.async_create_task(
+                async_recheck_pictures(hass, entry, tid, "tagset changed", include_current=False),
+                f"recheck-{tid}",
+            )
 
         @callback
         def _invalidate_staged_for_all_tvs(*_args: Any) -> None:
@@ -1977,6 +1967,8 @@ if _HA_AVAILABLE:
 
             update_tv_config(hass, target_entry, tv_id, {CONF_MOOD_SENSOR: sensor or None})
             _LOGGER.info("Set mood sensor to '%s' for %s", sensor or "(none)", tv_name)
+            _subscribe_mood_sensors()
+            _recheck_if_moods_changed(tv_id)
 
         async def async_handle_activate_mood(call: ServiceCall) -> None:
             """Manually activate one or more moods on a TV with optional expiry."""
@@ -2011,6 +2003,7 @@ if _HA_AVAILABLE:
 
             update_tv_config(hass, target_entry, tv_id, update_data)
             _LOGGER.info("Activated moods %s for %s", mood_ids, tv_name)
+            _recheck_if_moods_changed(tv_id)
             log_activity(
                 hass, target_entry.entry_id, tv_id,
                 "mood_activated",
@@ -2036,6 +2029,7 @@ if _HA_AVAILABLE:
                 CONF_MOOD_OVERRIDE_EXPIRY: None,
             })
             _LOGGER.info("Deactivated mood overrides for %s", tv_name)
+            _recheck_if_moods_changed(tv_id)
 
         # Register mood services
         hass.services.async_register(
@@ -2053,6 +2047,66 @@ if _HA_AVAILABLE:
             "deactivate_mood",
             async_handle_deactivate_mood,
         )
+
+        # ----- Pictures chosen ahead that may no longer fit (recheck.py) -----
+        from .recheck import async_recheck_pictures  # noqa: E402
+        from .shuffle import _resolve_active_moods as _active_moods_for  # noqa: E402
+        from homeassistant.helpers.event import async_track_state_change_event  # noqa: E402
+
+        def _recheck_tv(tid: str, reason: str) -> None:
+            hass.async_create_task(
+                async_recheck_pictures(hass, entry, tid, reason), f"recheck-{tid}"
+            )
+
+        def _recheck_if_moods_changed(tid: str) -> None:
+            """Recheck a TV's pictures if its active moods differ from those last seen."""
+            seen = hass.data[DOMAIN][entry.entry_id].setdefault("seen_moods", {})
+            moods = _active_moods_for(hass, get_tv_config(entry, tid) or {})
+            if seen.get(tid) != moods:
+                _LOGGER.info("Moods for %s now %s", tid, moods or "none")
+                seen[tid] = moods
+                _recheck_tv(tid, "moods changed")
+
+        def _subscribe_mood_sensors() -> None:
+            """Watch each TV's mood sensor (resubscribed when one is set)."""
+            entry_data = hass.data[DOMAIN][entry.entry_id]
+            if unsub := entry_data.pop("mood_sensor_unsub", None):
+                unsub()
+            by_sensor: dict[str, list[str]] = {}
+            for tid, cfg in list_tv_configs(entry).items():
+                if cfg.get(CONF_MOOD_SENSOR):
+                    by_sensor.setdefault(cfg[CONF_MOOD_SENSOR], []).append(tid)
+            if not by_sensor:
+                return
+
+            @callback
+            def _on_mood_sensor(event: Any) -> None:
+                for tid in by_sensor.get(event.data.get("entity_id"), []):
+                    _recheck_if_moods_changed(tid)
+
+            entry_data["mood_sensor_unsub"] = async_track_state_change_event(
+                hass, list(by_sensor), _on_mood_sensor
+            )
+
+        hass.data[DOMAIN][entry.entry_id]["seen_moods"] = {
+            tid: _active_moods_for(hass, cfg) for tid, cfg in list_tv_configs(entry).items()
+        }
+        _subscribe_mood_sensors()
+        entry.async_on_unload(
+            lambda: (hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).pop("mood_sensor_unsub", None) or (lambda: None))()
+        )
+
+        async def async_handle_recheck_pictures(call: ServiceCall) -> None:
+            """Tagsets, moods or the blacklist changed in the add-on: recheck every TV."""
+            reason = call.data.get("reason") or "settings changed"
+            entry_data = hass.data[DOMAIN][entry.entry_id]
+            for cache in (entry_data.get("tagset_cache"), entry_data.get("mood_cache")):
+                if cache:
+                    await cache.async_refresh()
+            for tid in list_tv_configs(entry):
+                _recheck_tv(tid, reason)
+
+        hass.services.async_register(DOMAIN, "recheck_pictures", async_handle_recheck_pictures)
 
         # Service to set recency windows
         async def async_handle_set_recency_windows(call: Any) -> None:

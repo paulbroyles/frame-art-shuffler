@@ -158,11 +158,19 @@ packet is ignored until the TV has really fallen asleep.
   logged in `/config/frame_art/logs/sleep_uploads.log`.
 - If staging fails while the screen stays on, the poll retries it with
   backoff (60 s, doubling to 15 min) until something is staged.
-- **When the tagset changes, both slots are refilled at once, waking the TV if need be.**
-  The staged image and the choice after it are dropped. The tagset services already wake
-  the TV and shuffle when its screen isn't on, and the screen-on staging follows; a
-  calendar override ending now does the same. When the add-on's web-source settings
-  change, it fetches its waiting image again.
+- **Pictures that no longer fit are replaced before they are seen** (`recheck.py`).
+  A TV holds up to three pictures chosen ahead: the one on it while the screen is off
+  (seen at the next wake), the staged one, and the choice after that. After a tagset
+  switch or edit, a mood change (sensor or service) or a blacklisting, the add-on is asked
+  which still fit (`POST /api/shuffle/eligible`; the add-on calls the `recheck_pictures`
+  service after its own edits). Only rules that rule a picture out count; weights and
+  boosts keep it. One that no longer fits is replaced: the picture on the TV by a shuffle,
+  which wakes it (no silent wake exists); the staged one at once if the screen is on,
+  otherwise at the next screen-on, before it would be shown; the next choice by choosing
+  again. A picture being looked at is never replaced. A staged picture chosen under other
+  rules is also checked before a shuffle uses it. If the TV can't be reached, the shuffle
+  runs as soon as the poll sees its screen come on. The add-on's own waiting picture is
+  fetched again after a web-source settings change.
 - What is staged is also saved to disk (`staged_images.py`), because the image stays on
   the TV through a Home Assistant restart. Before that, a screen-off soon after a restart
   was skipped (twice on 2026-12-17).
